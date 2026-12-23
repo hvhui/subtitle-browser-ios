@@ -211,7 +211,7 @@ final class SubtitleEngine: ObservableObject {
             return hit
         }
         // Otherwise keep the most recent cue for a few seconds.
-        if let last = cues.last(where: { $0.end <= time && time - $0.end < 5 }) {
+        if let last = cues.last(where: { $0.end <= time && time - $0.end < 20 }) {
             return last
         }
         return nil
@@ -623,7 +623,13 @@ final class SubtitleEngine: ObservableObject {
         } else {
             chinese = ""
         }
-        cues.append(SubtitleCue(start: segment.start, end: segment.end,
+        // Recognition often finishes after the segment already
+        // played; an expired cue would never be seen. Show it
+        // late (from now, 8s) instead of dropping it silently.
+        let now = currentTimeProvider()
+        let displayStart = segment.end < now ? now : segment.start
+        let displayEnd = segment.end < now ? now + 8 : segment.end
+        cues.append(SubtitleCue(start: displayStart, end: displayEnd,
                                 original: text, chinese: chinese))
         cues.sort { $0.start < $1.start }
         if cues.count > 300 { cues.removeFirst(cues.count - 300) }
@@ -798,7 +804,108 @@ final class SubtitleEngine: ObservableObject {
             return output
         }
         try? FileManager.default.removeItem(at: output)
+        // HLS segments are usually MPEG-TS, which AVFoundation
+        // cannot open as a local file and Speech/Whisper cannot
+        // read at all. Demux the AAC/MP3 audio track out of the
+        // TS container ourselves, then export that to m4a.
+        if let demuxed = demuxTSAudio(from: fileURL) {
+            if demuxed.pathExtension == "m4a" { return demuxed }
+            let asset2 = AVURLAsset(url: demuxed)
+            if let session2 = AVAssetExportSession(
+                asset: asset2, presetName: AVAssetExportPresetAppleM4A) {
+                let out2 = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("audio-\(UUID().uuidString).m4a")
+                session2.outputURL = out2
+                session2.outputFileType = .m4a
+                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                    session2.exportAsynchronously { c.resume() }
+                }
+                if session2.status == .completed {
+                    try? FileManager.default.removeItem(at: demuxed)
+                    return out2
+                }
+                try? FileManager.default.removeItem(at: out2)
+            }
+            return demuxed // raw .aac/.mp3: recognizers can read it
+        }
         return nil
+    }
+
+    /// Minimal MPEG-TS audio demuxer: parse PAT/PMT to find the
+    /// AAC (0x0F) or MP3 (0x03/0x04) elementary stream, collect
+    /// its PES payloads, write them as a raw .aac/.mp3 file.
+    /// Returns nil when the file is not TS or has no such track
+    /// (e.g. LATM/AC-3 audio, which this does not handle).
+    private func demuxTSAudio(from fileURL: URL) -> URL? {
+        guard let data = try? Data(contentsOf: fileURL),
+              data.count >= 188 * 3, data[0] == 0x47 else { return nil }
+        let bytes = [UInt8](data)
+        var pmtPID: Int? = nil
+        var audioPID: Int? = nil
+        var audioExt = "aac"
+        var payload = Data()
+        var offset = 0
+        while offset + 188 <= bytes.count {
+            defer { offset += 188 }
+            guard bytes[offset] == 0x47 else { continue }
+            let pusi = bytes[offset + 1] & 0x40 != 0
+            let pid = (Int(bytes[offset + 1] & 0x1F) << 8) | Int(bytes[offset + 2])
+            let adaptation = (bytes[offset + 3] >> 4) & 0x3
+            var pos = offset + 4
+            if adaptation == 2 { continue }
+            if adaptation == 3 {
+                pos += 1 + Int(bytes[pos])
+                if pos >= offset + 188 { continue }
+            }
+            if pid == 0 && pusi {
+                // PAT: find first program's PMT PID.
+                var q = pos + 1 + Int(bytes[pos]) // pointer field
+                guard q + 8 <= offset + 188 else { continue }
+                let sectionLength = (Int(bytes[q + 1] & 0x0F) << 8) | Int(bytes[q + 2])
+                let end = min(q + 3 + sectionLength - 4, offset + 188)
+                q += 8
+                while q + 4 <= end {
+                    let program = (Int(bytes[q]) << 8) | Int(bytes[q + 1])
+                    let p = (Int(bytes[q + 2] & 0x1F) << 8) | Int(bytes[q + 3])
+                    if program != 0 { pmtPID = p; break }
+                    q += 4
+                }
+            } else if let pmt = pmtPID, pid == pmt, pusi, audioPID == nil {
+                var q = pos + 1 + Int(bytes[pos])
+                guard q + 12 <= offset + 188 else { continue }
+                let sectionLength = (Int(bytes[q + 1] & 0x0F) << 8) | Int(bytes[q + 2])
+                let end = min(q + 3 + sectionLength - 4, offset + 188)
+                let programInfoLength = (Int(bytes[q + 10] & 0x0F) << 8) | Int(bytes[q + 11])
+                q += 12 + programInfoLength
+                while q + 5 <= end {
+                    let streamType = bytes[q]
+                    let elementaryPID = (Int(bytes[q + 1] & 0x1F) << 8) | Int(bytes[q + 2])
+                    let esInfoLength = (Int(bytes[q + 3] & 0x0F) << 8) | Int(bytes[q + 4])
+                    if streamType == 0x0F { audioPID = elementaryPID; audioExt = "aac" }
+                    if streamType == 0x03 || streamType == 0x04 {
+                        audioPID = elementaryPID; audioExt = "mp3"
+                    }
+                    q += 5 + esInfoLength
+                }
+            } else if let apid = audioPID, pid == apid {
+                var q = pos
+                if pusi {
+                    // PES header: 00 00 01, stream id, length,
+                    // flags, header data length at byte 8.
+                    guard q + 9 <= offset + 188,
+                          bytes[q] == 0, bytes[q + 1] == 0, bytes[q + 2] == 1
+                    else { continue }
+                    q += 9 + Int(bytes[q + 8])
+                    if q >= offset + 188 { continue }
+                }
+                payload.append(contentsOf: bytes[q..<(offset + 188)])
+            }
+        }
+        guard payload.count > 1024 else { return nil }
+        let out = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ts-audio-\(UUID().uuidString).\(audioExt)")
+        guard (try? payload.write(to: out)) != nil else { return nil }
+        return out
     }
 
     // MARK: - Speech recognition
@@ -876,36 +983,73 @@ final class SubtitleEngine: ObservableObject {
         return await recognizeApple(url: url)
     }
 
+    /// User-controlled in Settings (「苹果云端识别兜底」),
+    /// default OFF: Apple recognition stays strictly on-device
+    /// unless the user turns it on. When on, an empty/failed
+    /// on-device pass retries once via Apple's server
+    /// recognition (the audio snippet is sent to Apple) —
+    /// needed when the on-device model for the language is
+    /// supported but not installed, which otherwise returns
+    /// empty text with no error.
+    static var allowAppleServerFallback: Bool {
+        UserDefaults.standard.bool(forKey: "allowAppleServerFallback")
+    }
+
     private func recognizeApple(url: URL) async -> String? {
-        guard speechAuthorized else { return nil }
+        guard speechAuthorized else {
+            status = "语音识别权限未允许（设置里打开后重试）"
+            return nil
+        }
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: sourceLanguage.rawValue)),
               recognizer.isAvailable else {
             status = "当前语言的语音识别不可用（可能需要下载语言包）"
             return nil
         }
-        let request = SFSpeechURLRecognitionRequest(url: url)
-        request.shouldReportPartialResults = false
         if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
+            let (text, error) = await recognizeAppleOnce(
+                recognizer: recognizer, url: url, onDevice: true)
+            if let text, !text.isEmpty { return text }
+            appendDiagnostic("苹果本机识别为空\(error.map { "：\($0)" } ?? "")")
+            if !Self.allowAppleServerFallback {
+                status = "苹果本机识别没出文字（日语本机模型可能没装，可在设置打开苹果云端识别兜底）"
+                return nil
+            }
+            status = "本机识别没出文字，改用苹果云端识别这段…"
         }
-        return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+        let (text, error) = await recognizeAppleOnce(
+            recognizer: recognizer, url: url, onDevice: false)
+        if let text, !text.isEmpty { return text }
+        status = "苹果识别没出文字\(error.map { "：\($0)" } ?? "（这段可能没人声）")"
+        return nil
+    }
+
+    private func recognizeAppleOnce(
+        recognizer: SFSpeechRecognizer, url: URL, onDevice: Bool
+    ) async -> (String?, String?) {
+        let request = SFSpeechURLRecognitionRequest(url: url)
+        request.shouldReportPartialResults = true
+        request.requiresOnDeviceRecognition = onDevice
+        return await withCheckedContinuation {
+            (continuation: CheckedContinuation<(String?, String?), Never>) in
             var finished = false
-            let finish: (String?) -> Void = { value in
+            var latest: String? = nil
+            let finish: (String?, String?) -> Void = { value, error in
                 if !finished {
                     finished = true
-                    continuation.resume(returning: value)
+                    continuation.resume(returning: (value, error))
                 }
             }
             recognizer.recognitionTask(with: request) { result, error in
-                if let result, result.isFinal {
-                    finish(result.bestTranscription.formattedString)
-                } else if error != nil {
-                    finish(result?.bestTranscription.formattedString)
+                if let result {
+                    latest = result.bestTranscription.formattedString
+                    if result.isFinal { finish(latest, nil); return }
+                }
+                if let error {
+                    finish(latest, error.localizedDescription)
                 }
             }
-            // Safety timeout so one bad segment cannot stall the queue.
             DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
-                finish(nil)
+                finish(latest, "识别超时（20秒）")
             }
         }
     }

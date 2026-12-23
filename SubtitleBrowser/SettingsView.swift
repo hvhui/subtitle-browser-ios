@@ -27,6 +27,7 @@ struct SettingsView: View {
     @State private var workerURL: String = CloudRecognitionService.workerURL
     @State private var workerToken: String = CloudRecognitionService.cloudflareToken
     @State private var groqKey: String = CloudRecognitionService.groqAPIKey
+    @AppStorage("allowAppleServerFallback") private var allowAppleServerFallback = false
     @State private var selfTestRunning = false
     @State private var selfTestResult: SelfTestResult?
     @State private var logCopied = false
@@ -104,6 +105,10 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.inline)
                     Text((RecognitionEngine(rawValue: engineRaw) ?? .whisperJapanese).detail)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                    Toggle("苹果云端识别兜底", isOn: $allowAppleServerFallback)
+                    Text("默认关。打开后，本机识别没出文字时，会把那一小段音频发给苹果云端识别一次；日语本机模型没装在手机上时可能需要它。不打开就只走本机。")
                         .font(.body)
                         .foregroundStyle(.secondary)
                     Text(model.engine.whisper.modelStatus).font(.body)
