@@ -2,7 +2,7 @@
 
 Curtain 是带实时翻译字幕的浏览器：在内置浏览器里打开日语/英语影片链接，戴耳机看，自动出中文翻译字幕叠在画面下方。
 
-- 不用屏幕共享，不用外放，不用麦克风听声音，不用注册账号，免费。
+- 不用屏幕共享，不用外放，不用麦克风听声音，免费。默认本机识别不用注册账号；云端引擎可选，需要自己的 Worker/Key。
 - 字幕样式按已确认的原型：字号 12–48px 滑杆细调（带 −/＋ 和 px 显示）、背景贴着文字且不透明度 0–100% 可调（默认 55%）、没有左上角/右上角提示、可切只要中文/双语/只要原文、字幕快慢延迟可调。
 
 > 显示名是 **Curtain**；工程内部 target / scheme / IPA 文件名仍为 `SubtitleBrowser`，Bundle ID 仍为 `com.cenjianing.subtitlebrowser`，避免改名影响签名和云端构建。界面按苹果官方 HIG《Materials》与《Applying Liquid Glass to custom views》：液态玻璃只用在浮于内容之上的导航/控制层、克制使用——底部 Safari 式悬浮地址/工具栏（regular 变体 + interactive，GlassEffectContainer 包裹，胶囊/圆形同心形状）和设置页的控制按钮；不用 clear 变体。内容层（网页、起始页、字幕）不用玻璃，起始页用标准材质与系统颜色，字幕文字背景仍是可调不透明度的实色（默认 55%）保证看得清。按钮点击区至少 44pt，文字用 Dynamic Type 文本样式，深色模式自动。
@@ -11,8 +11,20 @@ Curtain 是带实时翻译字幕的浏览器：在内置浏览器里打开日语
 
 1. 内置浏览器（WKWebView）打开影片页面，正常播放。
 2. 注入脚本找页面里的 `<video>` 和 `.m3u8` 视频流地址，报给原生层。
-3. 原生层下载即将播放的 HLS 分片，提取音频，用苹果本机语音识别（日语 ja-JP / 英语 en-US 可选）转文字。
+3. 原生层下载即将播放的 HLS 分片，提取音频，用选定的识别引擎转文字（见下）。
 4. 用苹果翻译框架翻成简体中文，按分片时间轴叠加显示，可用延迟校准对齐。
+
+## 识别引擎（设置里可切换，默认 Whisper 日语）
+
+- **Whisper 日语（最好，默认）**：日语专用 kotoba-whisper-v2.2（由 Whisper large-v3 日语蒸馏，Apache-2.0），CoreML 版来自 Hugging Face `yslinear/kotoba-whisper-v2.2-coreml`，经 WhisperKit（Argmax，MIT）在本机神经引擎运行。第一次用要下载模型（较大，可能上 GB 级，建议 Wi-Fi；设置页有下载进度），之后缓存在本机、离线识别。下载或识别失败会自动退回苹果系统识别，不会没字幕。
+- **Whisper large-v3-turbo**：Argmax 压缩版 `large-v3-v20240930_626MB`（约 626MB，官方推荐的最高准确率档），日语英语都能识别，同样首次下载后缓存。
+- **云端 Cloudflare Whisper**：音频片段上传到你自己的 Cloudflare Worker，用 Workers AI 的 `@cf/openai/whisper-large-v3-turbo` 识别。不用下载模型、手机不发热；免费额度约每天 10,000 neurons（该模型约 46.63 neurons/音频分钟，约 3.5 小时/天），用完自动退回苹果识别。部署：把 `cloudflare-worker/worker.js` 粘到一个新 Worker，给它加 Workers AI 绑定（变量名 `AI`）和一个长随机密钥变量 `WORKER_TOKEN`，然后在 App 设置里选这个引擎、填 Worker 地址和同一个令牌（令牌存钥匙串）。接口约定：App 以 POST 原始音频字节调用，带 `Authorization: Bearer <令牌>` 和 `X-Language: ja`，Worker 返回 JSON `{"text": "..."}`（App 也能读 Workers AI 风格的 `{"result": {"text": ...}}`）。
+- **云端 Groq Whisper**：音频片段上传 Groq 的 `whisper-large-v3`（OpenAI 兼容接口），速度快。需要自己的 Groq API Key，在设置里填、存钥匙串，不写进工程。免费额度有限（次数和音频时长都有限），到限自动退回苹果识别。
+- **苹果系统识别（快）**：不用下载、速度最快，日语准确率不如 Whisper。
+
+选云端引擎时音频片段会离开手机上传到对应服务；选 Whisper/苹果时识别全在本机。工程里没有硬编码任何 Key、令牌或 Worker 地址。
+
+翻译始终用苹果翻译框架翻成简体中文，默认只显示中文（可切双语/只要原文）。选择会记住。
 
 ## 拿到 IPA 并用自己的证书签名（主路径）
 
@@ -52,7 +64,7 @@ open SubtitleBrowser.xcodeproj
 - **还没在真机上验证过。** 这个工程是在没有 Mac/Xcode 的环境里写的，代码按苹果公开 API 写、尽量保证能编译，但第一次构建如果有编译错误，把 Actions 的报错日志发回来修。
 - **不是每个站都能出字幕。** 只有页面暴露 `.m3u8` 流、且 CDN 允许 App 直接下载分片时才行。Cloudflare 验证、DRM 加密、流地址带一次性 token 绑定浏览器会话的站，可能检测不到流或下载分片被拒（状态里会写原因）。
 - **有延迟。** 字幕要等分片下载+识别+翻译，通常比原声晚几秒到一个分片时长；提前下载后面的分片能减小，但做不到零延迟。延迟校准可以微调对齐。
-- **识别和翻译质量看苹果本机模型。** 日语口语、背景音乐、多人同时说话时识别会出错；翻译是苹果翻译框架的水平，语言包要先下载。
+- **识别质量看引擎。** Whisper 日语版明显好于苹果识别，但日语口语、背景音乐、多人同时说话仍会出错；翻译是苹果翻译框架的水平（偏直译），语言包要先下载。Whisper 模型下载失败/没下完时自动退回苹果识别。
 - **音频提取可能失败。** 有些站的 TS 分片 AVFoundation 读不了，那一段字幕会跳过。
 - 长时间播放会持续下载分片做识别，耗电和流量都比单纯看视频多；识别用的是最低画质分片，尽量省流量。
 
@@ -68,8 +80,11 @@ SubtitleBrowser/
   BrowserModel.swift         导航状态、JS 消息处理
   SubtitleEngine.swift       HLS 分片下载、音频提取、语音识别、字幕队列
   TranslationService.swift   苹果翻译框架封装（不可用时降级显示原文）
-  SettingsView.swift         字号/透明度/双语/延迟/语言设置
+  SettingsView.swift         字号/透明度/双语/延迟/语言/识别引擎设置
+  WhisperService.swift       WhisperKit 模型下载（进度）/加载/识别
+  CloudRecognitionService.swift  云端引擎（Cloudflare Worker / Groq）+ 钥匙串存 Key
+cloudflare-worker/worker.js  Cloudflare Worker 示例（Workers AI Whisper，Bearer 令牌校验）
   Models.swift               数据模型
 ```
 
-无第三方依赖。部署目标 iOS 26.0（Liquid Glass 界面），构建需要 Xcode 26 SDK。
+第三方依赖：WhisperKit Swift Package（Argmax，MIT，`argmaxinc/argmax-oss-swift`），构建时由 Xcode 自动拉取；模型首次运行时从 Hugging Face 下载。部署目标 iOS 26.0（Liquid Glass 界面），构建需要 Xcode 26 SDK。
