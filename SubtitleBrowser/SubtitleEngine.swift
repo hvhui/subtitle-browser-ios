@@ -611,8 +611,8 @@ final class SubtitleEngine: ObservableObject {
     /// segment (estimated from duration), capped at 128MB.
     private func exportViaRangeChunk(segment: HLSSegment) async -> URL? {
         guard directDuration > 0,
-              let expected = try? await probeDirect(segment.url),
-              let total = expected, total > 0 else { return nil }
+              let total = try? await probeDirect(segment.url),
+              total > 0 else { return nil }
         let bytesPerSecond = Double(total) / directDuration
         let wanted = Int64(bytesPerSecond * (segment.end + 5))
         let cap: Int64 = 128 * 1024 * 1024
