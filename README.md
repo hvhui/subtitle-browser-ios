@@ -1,9 +1,11 @@
-# 字幕浏览器（iPhone 侧载版）
+# Curtain（iPhone 侧载版）
 
-在 App 内置浏览器里打开日语/英语影片链接，戴耳机看，自动出中文翻译字幕叠在画面下方。
+Curtain 是带实时翻译字幕的浏览器：在内置浏览器里打开日语/英语影片链接，戴耳机看，自动出中文翻译字幕叠在画面下方。
 
 - 不用屏幕共享，不用外放，不用麦克风听声音，不用注册账号，免费。
 - 字幕样式按已确认的原型：字号 12–48px 滑杆细调（带 −/＋ 和 px 显示）、背景贴着文字且不透明度 0–100% 可调（默认 55%）、没有左上角/右上角提示、可切只要中文/双语/只要原文、字幕快慢延迟可调。
+
+> 显示名是 **Curtain**；工程内部 target / scheme / IPA 文件名仍为 `SubtitleBrowser`，Bundle ID 仍为 `com.cenjianing.subtitlebrowser`，避免改名影响签名和云端构建。界面按苹果官方 HIG《Materials》与《Applying Liquid Glass to custom views》：液态玻璃只用在浮于内容之上的导航/控制层、克制使用——底部 Safari 式悬浮地址/工具栏（regular 变体 + interactive，GlassEffectContainer 包裹，胶囊/圆形同心形状）和设置页的控制按钮；不用 clear 变体。内容层（网页、起始页、字幕）不用玻璃，起始页用标准材质与系统颜色，字幕文字背景仍是可调不透明度的实色（默认 55%）保证看得清。按钮点击区至少 44pt，文字用 Dynamic Type 文本样式，深色模式自动。
 
 ## 原理
 
@@ -19,10 +21,10 @@
 ### 方法一：GitHub Actions 云端构建（不用 Mac）
 
 1. 把本目录推到你的 GitHub 仓库（私有仓库也可以）。
-2. 打开仓库的 **Actions** 页，选 **Build unsigned IPA**，点 **Run workflow**（推到 main 分支也会自动跑）。
+2. 打开仓库的 **Actions** 页，选 **Build unsigned IPA**，点 **Run workflow**（推到 main 分支也会自动跑）。构建机需要带 Xcode 26 的 macOS runner（workflow 里已自动选 Xcode_26）。
 3. 跑完后在该次运行的 **Artifacts** 里下载 `SubtitleBrowser-unsigned-ipa`，解压得到 `SubtitleBrowser-unsigned.ipa`。
 4. 用你自己的证书给这个 IPA 签名（你平时用的签名工具即可，Bundle ID 是 `com.cenjianing.subtitlebrowser`，签名时按你的证书/描述文件要求改也可以）。
-5. 签好后用你平时的方式安装到 iPhone（iOS 17 以上，你的 26.3 没问题）。
+5. 签好后用你平时的方式安装到 iPhone。**需要 iOS 26.0 以上**（用了液态玻璃 API，部署目标已升到 26.0；你的 26.3 没问题，iOS 25 及以下的设备装不了）。签名方式不变，仍用你自己的证书；注意描述文件/证书要允许这个 Bundle ID，且构建需要 Xcode 26（GitHub Actions 已加选 Xcode 26 的步骤）。
 
 ### 方法二：有 Mac 时本地构建
 
@@ -70,4 +72,4 @@ SubtitleBrowser/
   Models.swift               数据模型
 ```
 
-无第三方依赖。部署目标 iOS 17.0，翻译框架需要 iOS 17.4+（低版本自动降级为只显示原文）。
+无第三方依赖。部署目标 iOS 26.0（Liquid Glass 界面），构建需要 Xcode 26 SDK。

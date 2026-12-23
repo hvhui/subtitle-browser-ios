@@ -2,20 +2,20 @@ name: SubtitleBrowser
 options:
   bundleIdPrefix: com.cenjianing
   deploymentTarget:
-    iOS: "17.0"
-  xcodeVersion: "15.0"
+    iOS: "26.0"
+  xcodeVersion: "26.0"
   generateEmptyDirectories: true
 targets:
   SubtitleBrowser:
     type: application
     platform: iOS
-    deploymentTarget: "17.0"
+    deploymentTarget: "26.0"
     sources:
       - path: SubtitleBrowser
     info:
       path: SubtitleBrowser/Info.plist
       properties:
-        CFBundleDisplayName: 字幕浏览器
+        CFBundleDisplayName: Curtain
         CFBundleShortVersionString: "0.1.0"
         CFBundleVersion: "1"
         UILaunchStoryboardName: ""
@@ -38,7 +38,7 @@ targets:
         PRODUCT_NAME: SubtitleBrowser
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGN_IDENTITY: ""
