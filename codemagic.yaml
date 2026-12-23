@@ -1,0 +1,36 @@
+workflows:
+  ios-unsigned:
+    name: Curtain unsigned IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate Xcode project
+        script: xcodegen generate
+      - name: Build unsigned app
+        script: |
+          xcodebuild \
+            -project SubtitleBrowser.xcodeproj \
+            -scheme SubtitleBrowser \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+      - name: Package unsigned IPA
+        script: |
+          APP_PATH=$(find build/Build/Products -name "SubtitleBrowser.app" -type d | head -n 1)
+          echo "App: $APP_PATH"
+          test -n "$APP_PATH"
+          rm -rf Payload SubtitleBrowser-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r SubtitleBrowser-unsigned.ipa Payload
+          ls -lh SubtitleBrowser-unsigned.ipa
+    artifacts:
+      - SubtitleBrowser-unsigned.ipa
