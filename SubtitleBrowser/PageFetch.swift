@@ -126,7 +126,7 @@ final class PageFetchBridge {
             self?.fail(id: id, message: "页面内抓取超时（\(Int(timeout))秒没传完）")
         }
 
-        return try await withCheckedContinuation { continuation in
+        return try await withCheckedThrowingContinuation { continuation in
             item.continuation = continuation
         }
     }
