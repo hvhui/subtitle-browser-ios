@@ -43,6 +43,18 @@ final class SubtitleEngine: ObservableObject {
     }
     /// Cookies from the active tab's WKHTTPCookieStore for a URL.
     var cookieProvider: (URL) async -> [HTTPCookie] = { _ in [] }
+    /// In-page fetch (page downloads the stream itself, chunks it
+    /// back). Primary fallback when the CDN 403s native requests.
+    var pageFetchProvider: (URL, Int64?, Int64?, Int64) async throws -> PageFetchResult = {
+        _, _, _, _ in
+        throw NSError(domain: "PageFetch", code: 3,
+                      userInfo: [NSLocalizedDescriptionKey: "页面内抓取未接线"])
+    }
+    /// Last resort: in-page captureStream/MediaRecorder audio.
+    var pageCaptureProvider: (Double) async throws -> PageFetchResult = { _ in
+        throw NSError(domain: "PageFetch", code: 3,
+                      userInfo: [NSLocalizedDescriptionKey: "页面内录音未接线"])
+    }
 
     private var segments: [HLSSegment] = []
     private var processed: Set<Int> = []
@@ -275,11 +287,21 @@ final class SubtitleEngine: ObservableObject {
     }
 
     private func fetchText(_ url: URL) async throws -> String {
-        let (data, response) = try await URLSession.shared.data(for: await makeRequest(url))
-        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-            throw Self.httpError(http.statusCode, what: "分片列表")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: await makeRequest(url))
+            if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                throw Self.httpError(http.statusCode, what: "分片列表")
+            }
+            return String(decoding: data, as: UTF8.self)
+        } catch {
+            // CDN may 403 native but serve the page itself.
+            status = "分片列表原生读取失败，改用页面内抓取…"
+            let result = try await pageFetchProvider(url, nil, nil, 4 * 1024 * 1024)
+            defer { try? FileManager.default.removeItem(at: result.file) }
+            status = "已用\(result.via)拿到分片列表，正在识别…"
+            let data = try Data(contentsOf: result.file)
+            return String(decoding: data, as: UTF8.self)
         }
-        return String(decoding: data, as: UTF8.self)
     }
 
     private func loadPlaylist(appendOnly: Bool = false) async throws {
@@ -388,13 +410,23 @@ final class SubtitleEngine: ObservableObject {
             seconds = CMTimeGetSeconds(duration)
         }
         if !(seconds.isFinite && seconds > 0) {
-            // Remote probe failed: check HTTP status, then local file.
-            let probe = try await probeDirect(streamURL)
-            status = "直链远程读取失败，改为下载后本地提取…"
-            let local = try await downloadDirectFile(streamURL, expectedBytes: probe)
-            let localAsset = AVURLAsset(url: local)
-            if let duration = try? await localAsset.load(.duration) {
-                seconds = CMTimeGetSeconds(duration)
+            // Remote probe failed (often CDN 403): page fetches it
+            // itself first, native download second.
+            status = "直链远程读取失败，改用页面内抓取…"
+            if let local = try? await pageFetchDirectFile(streamURL) {
+                let localAsset = AVURLAsset(url: local)
+                if let duration = try? await localAsset.load(.duration) {
+                    seconds = CMTimeGetSeconds(duration)
+                }
+            }
+            if !(seconds.isFinite && seconds > 0) {
+                let probe = try await probeDirect(streamURL)
+                status = "页面内抓取也没拿到，改为原生下载后本地提取…"
+                let local = try await downloadDirectFile(streamURL, expectedBytes: probe)
+                let localAsset = AVURLAsset(url: local)
+                if let duration = try? await localAsset.load(.duration) {
+                    seconds = CMTimeGetSeconds(duration)
+                }
             }
         }
         guard seconds.isFinite, seconds > 0 else {
@@ -425,6 +457,26 @@ final class SubtitleEngine: ObservableObject {
         }
         let length = http.expectedContentLength
         return length > 0 ? length : nil
+    }
+
+    /// Page fetches the direct file itself (credentials include,
+    /// chunked back over the bridge) and caches it like a native
+    /// download. Cap 300MB; truncated partials are still tried
+    /// (moov-at-front files slice fine) but not cached.
+    private func pageFetchDirectFile(_ url: URL) async throws -> URL {
+        if let cachedFile, cachedFile.url == url,
+           FileManager.default.fileExists(atPath: cachedFile.file.path) {
+            return cachedFile.file
+        }
+        phase = "识别中"
+        status = "正在用页面内抓取下载直链文件（页面自己请求，绕过 CDN 对原生下载的拒绝）…"
+        let result = try await pageFetchProvider(url, nil, nil, 300 * 1024 * 1024)
+        status = "已用\(result.via)拿到 \(result.total / 1024 / 1024)MB\(result.truncated ? "（已截断）" : "")，本地提取音频…"
+        if !result.truncated {
+            if let cachedFile { try? FileManager.default.removeItem(at: cachedFile.file) }
+            cachedFile = (url, result.file)
+        }
+        return result.file
     }
 
     /// Download a direct file once (headers+cookies, progress in
@@ -563,7 +615,15 @@ final class SubtitleEngine: ObservableObject {
         if let out = await exportSlice(asset: remote, segment: segment) {
             return out
         }
-        // Remote export failed — find out why, then download.
+        // Remote export failed — page fetches it itself first
+        // (primary fallback for CDN 403 on native requests).
+        if let local = try? await pageFetchDirectFile(segment.url) {
+            if let out = await exportSlice(asset: AVURLAsset(url: local),
+                                           segment: segment) {
+                return out
+            }
+            status = "页面内抓取已拿到文件但读不出第 \(Int(segment.start)) 秒音轨，继续原生下载…"
+        }
         do {
             let expected = try await probeDirect(segment.url)
             let local = try await downloadDirectFile(segment.url, expectedBytes: expected)
@@ -582,7 +642,33 @@ final class SubtitleEngine: ObservableObject {
             status = "直链第 \(Int(segment.start)) 秒音频提取失败：\(error.localizedDescription)，分段下载也读不出"
             return nil
         } catch {
+            // Last resort: record the playing audio in-page.
+            // Real-time, so only when this segment is near "now".
+            if abs(segment.start - currentTimeProvider()) < 25,
+               let captured = await captureSlice(segment: segment) {
+                return captured
+            }
             status = "直链第 \(Int(segment.start)) 秒音频提取失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    /// captureStream/MediaRecorder in-page recording of the
+    /// currently playing audio (segment duration, real-time).
+    private func captureSlice(segment: HLSSegment) async -> URL? {
+        status = "下载都拿不到，改用页面内录音（captureStream，实时录 \(Int(segment.duration)) 秒）…"
+        do {
+            let result = try await pageCaptureProvider(segment.duration)
+            status = "已用\(result.via)录到音频，正在识别…"
+            // Normalize to m4a when AVFoundation can read it;
+            // otherwise hand the raw file to recognition as-is.
+            if let out = await extractAudio(from: result.file) {
+                try? FileManager.default.removeItem(at: result.file)
+                return out
+            }
+            return result.file
+        } catch {
+            status = "页面内录音也失败：\(error.localizedDescription)"
             return nil
         }
     }
@@ -633,17 +719,26 @@ final class SubtitleEngine: ObservableObject {
     }
 
     private func download(segment: HLSSegment) async throws -> URL {
-        let (data, response) = try await URLSession.shared.data(
-            for: await makeRequest(segment.url))
-        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-            throw Self.httpError(http.statusCode, what: "分片")
+        do {
+            let (data, response) = try await URLSession.shared.data(
+                for: await makeRequest(segment.url))
+            if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                throw Self.httpError(http.statusCode, what: "分片")
+            }
+            let ext = segment.url.pathExtension.isEmpty ? "ts" : segment.url.pathExtension
+            let fileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("segment-\(segment.index)-\(UUID().uuidString).\(ext)")
+            try data.write(to: fileURL)
+            return fileURL
+        } catch {
+            // Page fetches the segment itself (CDN 403 fallback).
+            let result = try await pageFetchProvider(
+                segment.url, nil, nil, 64 * 1024 * 1024)
+            status = "分片已用\(result.via)拿到，正在识别…"
+            return result.file
         }
-        let ext = segment.url.pathExtension.isEmpty ? "ts" : segment.url.pathExtension
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("segment-\(segment.index)-\(UUID().uuidString).\(ext)")
-        try data.write(to: fileURL)
-        return fileURL
     }
+
 
     /// Best-effort audio extraction to .m4a. Returns nil if AVFoundation
     /// cannot read the segment (common for raw MPEG-TS).

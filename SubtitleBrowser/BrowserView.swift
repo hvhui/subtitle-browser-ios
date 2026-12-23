@@ -135,7 +135,7 @@ struct BrowserView: UIViewRepresentable {
         var a = abs(s);
         if (!a || seenStreams[a]) return;
         seenStreams[a] = 1;
-        post({ type: 'stream', url: a, via: via || '' });
+        post({ type: 'stream', url: a, via: via || '', frameHref: location.href });
       }
       function scanTextForStreams(text) {
         if (!text || text.length > 2000000) return;
@@ -214,7 +214,7 @@ struct BrowserView: UIViewRepresentable {
             duration: isFinite(best.duration) ? best.duration : 0,
             paused: !!best.paused,
             src: best.currentSrc || best.src || '',
-            hasVideo: true
+            hasVideo: true, frameHref: location.href
           });
           reportURL(best.currentSrc || best.src, 'video');
         } else if (isTop) {
@@ -349,6 +349,261 @@ struct BrowserView: UIViewRepresentable {
         };
         document.addEventListener('DOMContentLoaded', ensureUI);
       }
+
+
+      // ---------- in-page fetching (CDN 403s native downloads) ----------
+      // Native asks the page to fetch the stream itself
+      // (credentials:'include', same session as the player) and
+      // stream it back in ~256KB base64 chunks. Runs in every
+      // frame; commands are targeted at the frame that reported
+      // the stream, broadcast to subframes via postMessage.
+      var fetchCancelled = {};
+      function b64encode(bytes) {
+        var bin = '', CH = 32768;
+        for (var i = 0; i < bytes.length; i += CH) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+        }
+        return btoa(bin);
+      }
+      function postChunks(id, buffer, via, status, contentType, truncated) {
+        var bytes = new Uint8Array(buffer);
+        var SIZE = 256 * 1024, offset = 0;
+        post({ type: 'fetchStart', id: id, status: status, total: bytes.length,
+               via: via, contentType: contentType || '', frameHref: location.href });
+        while (offset < bytes.length) {
+          if (fetchCancelled[id]) return false;
+          var slice = bytes.subarray(offset, Math.min(offset + SIZE, bytes.length));
+          post({ type: 'fetchChunk', id: id, offset: offset,
+                 data: b64encode(slice), frameHref: location.href });
+          offset += slice.length;
+        }
+        post({ type: 'fetchDone', id: id, status: status, total: bytes.length,
+               via: via, contentType: contentType || '',
+               truncated: !!truncated, frameHref: location.href });
+        return true;
+      }
+      function frameLabel() { return isTop ? '主框架' : '子框架'; }
+
+      async function tryFetchVariant(cmd, useRange, via) {
+        var headers = {};
+        if (useRange && cmd.range) headers['Range'] = cmd.range;
+        var resp = await origFetch(cmd.url, {
+          credentials: 'include', mode: 'cors', headers: headers,
+          cache: 'force-cache'
+        });
+        if (resp.type === 'opaque' || resp.status === 0) {
+          throw { status: 0, via: via, message: 'opaque 响应读不到内容' };
+        }
+        if (!resp.ok && resp.status !== 206) {
+          throw { status: resp.status, via: via, message: 'HTTP ' + resp.status };
+        }
+        var total = parseInt(resp.headers.get('content-length') || '0', 10) || 0;
+        var ctype = resp.headers.get('content-type') || '';
+        post({ type: 'fetchStart', id: cmd.id, status: resp.status, total: total,
+               via: via, contentType: ctype, frameHref: location.href });
+        var offset = 0, truncated = false;
+        if (resp.body && resp.body.getReader) {
+          var reader = resp.body.getReader();
+          var pending = new Uint8Array(0);
+          while (true) {
+            if (fetchCancelled[cmd.id]) { try { reader.cancel(); } catch (e) {} return; }
+            var r = await reader.read();
+            if (r.done) break;
+            var merged = new Uint8Array(pending.length + r.value.length);
+            merged.set(pending); merged.set(r.value, pending.length);
+            pending = merged;
+            while (pending.length >= 256 * 1024) {
+              if (offset + 256 * 1024 > cmd.maxBytes) { truncated = true; break; }
+              post({ type: 'fetchChunk', id: cmd.id, offset: offset,
+                     data: b64encode(pending.subarray(0, 256 * 1024)),
+                     frameHref: location.href });
+              offset += 256 * 1024;
+              pending = pending.subarray(256 * 1024);
+            }
+            if (truncated || offset >= cmd.maxBytes) {
+              truncated = true;
+              try { reader.cancel(); } catch (e) {}
+              break;
+            }
+          }
+          if (!truncated && pending.length) {
+            post({ type: 'fetchChunk', id: cmd.id, offset: offset,
+                   data: b64encode(pending), frameHref: location.href });
+            offset += pending.length;
+          }
+        } else {
+          var buf = await resp.arrayBuffer();
+          if (buf.byteLength > cmd.maxBytes) {
+            buf = buf.slice(0, cmd.maxBytes); truncated = true;
+          }
+          var bytes = new Uint8Array(buf);
+          for (var o = 0; o < bytes.length; o += 256 * 1024) {
+            if (fetchCancelled[cmd.id]) return;
+            post({ type: 'fetchChunk', id: cmd.id, offset: o,
+                   data: b64encode(bytes.subarray(o, Math.min(o + 256 * 1024, bytes.length))),
+                   frameHref: location.href });
+          }
+          offset = bytes.length;
+        }
+        post({ type: 'fetchDone', id: cmd.id, status: resp.status,
+               total: total || offset, via: via, contentType: ctype,
+               truncated: truncated, frameHref: location.href });
+      }
+
+      function tryXHRVariant(cmd, via) {
+        return new Promise(function(resolve, reject) {
+          var xhr = new XMLHttpRequest();
+          xhr.open('GET', cmd.url, true);
+          xhr.responseType = 'arraybuffer';
+          xhr.withCredentials = true;
+          if (cmd.range) { try { xhr.setRequestHeader('Range', cmd.range); } catch (e) {} }
+          xhr.onload = function() {
+            if (xhr.status >= 200 && xhr.status < 300) {
+              var buf = xhr.response;
+              var truncated = false;
+              if (buf.byteLength > cmd.maxBytes) {
+                buf = buf.slice(0, cmd.maxBytes); truncated = true;
+              }
+              postChunks(cmd.id, buf, via, xhr.status,
+                         xhr.getResponseHeader('content-type') || '', truncated);
+              resolve();
+            } else {
+              reject({ status: xhr.status, via: via, message: 'HTTP ' + xhr.status });
+            }
+          };
+          xhr.onerror = function() {
+            reject({ status: xhr.status || 0, via: via, message: 'XHR 网络错误' });
+          };
+          xhr.send();
+        });
+      }
+
+      async function doPageFetch(cmd) {
+        post({ type: 'fetchAck', id: cmd.id, frameHref: location.href });
+        var errors = [];
+        var attempts = [];
+        if (cmd.range) attempts.push(function() {
+          return tryFetchVariant(cmd, true, '页面内 fetch（Range，' + frameLabel() + '）');
+        });
+        attempts.push(function() {
+          return tryXHRVariant(cmd, '页面内 XHR（' + frameLabel() + '）');
+        });
+        attempts.push(function() {
+          return tryFetchVariant(cmd, false, '页面内 fetch（整片，' + frameLabel() + '）');
+        });
+        for (var i = 0; i < attempts.length; i++) {
+          if (fetchCancelled[cmd.id]) return;
+          try { await attempts[i](); return; }
+          catch (e) { errors.push(e); }
+        }
+        // no-cors probe: distinguishes opaque/CORS wall from 403.
+        var opaqueNote = '';
+        try {
+          var probe = await origFetch(cmd.url, { credentials: 'include', mode: 'no-cors' });
+          if (probe.type === 'opaque') opaqueNote = '；no-cors 只能拿到 opaque 响应';
+        } catch (e) {}
+        var last = errors[errors.length - 1] || {};
+        post({ type: 'fetchError', id: cmd.id, status: last.status || 0,
+               via: '页面内抓取（' + frameLabel() + '）',
+               message: errors.map(function(e) {
+                 return (e.via || '') + ' HTTP ' + (e.status || 0);
+               }).join('，') + opaqueNote,
+               frameHref: location.href });
+      }
+
+      async function doCapture(cmd) {
+        post({ type: 'fetchAck', id: cmd.id, frameHref: location.href });
+        var v = bestVideo();
+        if (!v) throw { status: 0, via: 'captureStream', message: '此框架没有 video 元素' };
+        var stream = null, via = 'captureStream+MediaRecorder（' + frameLabel() + '）';
+        try {
+          if (v.captureStream) stream = v.captureStream();
+          else if (v.mozCaptureStream) stream = v.mozCaptureStream();
+        } catch (e) {}
+        if (!stream || !stream.getAudioTracks().length) {
+          // WebAudio routing as last resort. createMediaElementSource
+          // can taint/silence cross-origin media, so also connect to
+          // destination to keep audible playback.
+          try {
+            var ctx = new (window.AudioContext || window.webkitAudioContext)();
+            var srcNode;
+            if (stream) srcNode = ctx.createMediaStreamSource(stream);
+            else srcNode = ctx.createMediaElementSource(v);
+            var dest = ctx.createMediaStreamDestination();
+            srcNode.connect(dest);
+            try { srcNode.connect(ctx.destination); } catch (e) {}
+            stream = dest.stream;
+            via = 'WebAudio+MediaRecorder（' + frameLabel() + '）';
+          } catch (e) {
+            throw { status: 0, via: 'captureStream/WebAudio',
+                    message: 'iOS WKWebView 不支持 captureStream 或无音轨：' + (e && e.message || e) };
+          }
+        }
+        if (!window.MediaRecorder) {
+          throw { status: 0, via: via, message: 'MediaRecorder 不可用' };
+        }
+        var audioOnly = new MediaStream(stream.getAudioTracks());
+        var mimes = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', ''];
+        var mime = '';
+        for (var i = 0; i < mimes.length; i++) {
+          if (!mimes[i] || MediaRecorder.isTypeSupported(mimes[i])) { mime = mimes[i]; break; }
+        }
+        var rec = new MediaRecorder(audioOnly, mime ? { mimeType: mime } : undefined);
+        var parts = [];
+        rec.ondataavailable = function(e) { if (e.data && e.data.size) parts.push(e.data); };
+        var stopped = new Promise(function(res) { rec.onstop = res; });
+        rec.start(1000);
+        await new Promise(function(res) { setTimeout(res, (cmd.seconds || 15) * 1000); });
+        try { rec.stop(); } catch (e) {}
+        await stopped;
+        var blob = new Blob(parts, { type: rec.mimeType || mime || 'audio/mp4' });
+        var buf = await blob.arrayBuffer();
+        if (!buf.byteLength) {
+          throw { status: 0, via: via, message: '录到 0 字节（可能无声或被 DRM 保护）' };
+        }
+        postChunks(cmd.id, buf, via, 200, blob.type, false);
+      }
+
+      function handleFetchCommand(cmd) {
+        if (!cmd || !cmd.id) return;
+        if (cmd.kind === 'cancel') { fetchCancelled[cmd.id] = 1; return; }
+        if (cmd.kind === 'cancelOthers') {
+          if (cmd.winner !== location.href) fetchCancelled[cmd.id] = 1;
+          return;
+        }
+        if (!cmd.broadcast && cmd.targetHref && cmd.targetHref !== location.href) return;
+        if (cmd.kind === 'fetch') {
+          doPageFetch(cmd).catch(function(e) {
+            post({ type: 'fetchError', id: cmd.id, status: (e && e.status) || 0,
+                   via: (e && e.via) || '页面内抓取',
+                   message: (e && e.message) || String(e),
+                   frameHref: location.href });
+          });
+        } else if (cmd.kind === 'capture') {
+          doCapture(cmd).catch(function(e) {
+            post({ type: 'fetchError', id: cmd.id, status: (e && e.status) || 0,
+                   via: (e && e.via) || 'captureStream',
+                   message: (e && e.message) || String(e),
+                   frameHref: location.href });
+          });
+        }
+      }
+      window.__curtainFetchCommand = function(cmd) {
+        if (isTop) {
+          // Route into subframes (player iframe): cross-origin
+          // postMessage is allowed; injected script there listens.
+          try {
+            var frames = document.querySelectorAll('iframe');
+            for (var i = 0; i < frames.length; i++) {
+              try { frames[i].contentWindow.postMessage({ __curtainCmd: cmd }, '*'); } catch (e) {}
+            }
+          } catch (e) {}
+        }
+        handleFetchCommand(cmd);
+      };
+      window.addEventListener('message', function(e) {
+        if (e.data && e.data.__curtainCmd) handleFetchCommand(e.data.__curtainCmd);
+      });
 
       setInterval(scan, 1000);
       document.addEventListener('DOMContentLoaded', function() { scan(); scanScriptsOnce(); });

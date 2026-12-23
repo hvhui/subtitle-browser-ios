@@ -427,8 +427,8 @@ struct ContentView: View {
             }
         } label: {
             Image(systemName: "slider.horizontal.3")
-                .font(.body.weight(.medium))
-                .foregroundStyle(.secondary)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.primary)
             .frame(width: 44, height: 52)
             .contentShape(Rectangle())
         }

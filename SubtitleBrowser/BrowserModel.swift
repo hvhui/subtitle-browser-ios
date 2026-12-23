@@ -296,6 +296,7 @@ final class BrowserModel: NSObject, ObservableObject {
     var onQuickSetting: ((String, String) -> Void)?
 
     let engine = SubtitleEngine()
+    let pageFetch = PageFetchBridge()
     weak var translator: TranslationService? {
         didSet { engine.translator = translator }
     }
@@ -365,6 +366,28 @@ final class BrowserModel: NSObject, ObservableObject {
                 return host == domain || host.hasSuffix("." + domain)
             }
         }
+        // In-page fetching: page fetches the stream itself when
+        // the CDN 403s native downloads (see PageFetch.swift).
+        pageFetch.evaluate = { [weak self] js in
+            self?.activeTab.webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+        engine.pageFetchProvider = { [weak self] url, rangeStart, rangeEnd, maxBytes in
+            guard let self else {
+                throw NSError(domain: "PageFetch", code: 3,
+                              userInfo: [NSLocalizedDescriptionKey: "页面已关闭"])
+            }
+            return try await self.pageFetch.fetch(
+                url: url, rangeStart: rangeStart, rangeEnd: rangeEnd,
+                maxBytes: maxBytes,
+                fileExtension: url.pathExtension.isEmpty ? "bin" : url.pathExtension)
+        }
+        engine.pageCaptureProvider = { [weak self] seconds in
+            guard let self else {
+                throw NSError(domain: "PageFetch", code: 3,
+                              userInfo: [NSLocalizedDescriptionKey: "页面已关闭"])
+            }
+            return try await self.pageFetch.captureAudio(seconds: seconds)
+        }
         engine.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -415,6 +438,7 @@ final class BrowserModel: NSObject, ObservableObject {
         guard tab.id != activeTabID else { return }
         activeTab.captureSnapshot()
         activeTabID = tab.id
+        pageFetch.cancelAll()
         engine.reset()
         videoState = tab.videoState
         pageStatus = tab.hasStartedNavigation
@@ -543,6 +567,7 @@ final class BrowserModel: NSObject, ObservableObject {
     }
 
     func open(url: URL) {
+        pageFetch.cancelAll()
         engine.reset()
         activeTab.videoState = VideoState()
         videoState = VideoState()
@@ -661,6 +686,15 @@ final class BrowserModel: NSObject, ObservableObject {
     private func handle(tab: BrowserTab, message: [String: Any]) {
         guard let type = message["type"] as? String else { return }
         let isActive = tab.id == activeTabID
+        if type.hasPrefix("fetch") {
+            if isActive { pageFetch.handle(message: message) }
+            return
+        }
+        if isActive, let frame = message["frameHref"] as? String, !frame.isEmpty {
+            // Route page-fetch commands to the frame that reported
+            // the stream/video (player may live in a subframe).
+            pageFetch.targetFrameHref = frame
+        }
         switch type {
         case "stream":
             guard isActive,
