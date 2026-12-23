@@ -18,6 +18,11 @@ struct SettingsView: View {
     @Binding var modeRaw: String
     @Binding var delay: Double
     @Binding var sourceLanguageRaw: String
+    @Binding var engineRaw: String
+
+    @State private var workerURL: String = CloudRecognitionService.workerURL
+    @State private var workerToken: String = CloudRecognitionService.cloudflareToken
+    @State private var groqKey: String = CloudRecognitionService.groqAPIKey
 
     var body: some View {
         NavigationStack {
@@ -82,6 +87,55 @@ struct SettingsView: View {
                     Text(delay == 0 ? "不偏移" : String(format: "%+.2f 秒", delay))
                         .font(.body.monospacedDigit())
                         .foregroundStyle(.secondary)
+                }
+
+                Section("识别引擎") {
+                    Picker("引擎", selection: $engineRaw) {
+                        ForEach(RecognitionEngine.allCases) { engine in
+                            Text(engine.label).tag(engine.rawValue)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    Text((RecognitionEngine(rawValue: engineRaw) ?? .whisperJapanese).detail)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                    Text(model.engine.whisper.modelStatus).font(.body)
+                    if let progress = model.engine.whisper.downloadProgress {
+                        ProgressView(value: progress) {
+                            Text("模型下载中 \(Int(progress * 100))%")
+                        }
+                    }
+                }
+
+                if engineRaw == RecognitionEngine.cloudflare.rawValue {
+                    Section("Cloudflare Worker") {
+                        TextField("Worker 地址 https://…workers.dev", text: $workerURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .onChange(of: workerURL) { _ in
+                                CloudRecognitionService.workerURL = workerURL
+                            }
+                        SecureField("访问令牌（Bearer）", text: $workerToken)
+                            .onChange(of: workerToken) { _ in
+                                CloudRecognitionService.cloudflareToken = workerToken
+                            }
+                        Text("音频片段会上传到这个 Worker 识别。令牌存在钥匙串里。Worker 部署方法见工程 README 和 cloudflare-worker/worker.js。")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if engineRaw == RecognitionEngine.groq.rawValue {
+                    Section("Groq") {
+                        SecureField("Groq API Key", text: $groqKey)
+                            .onChange(of: groqKey) { _ in
+                                CloudRecognitionService.groqAPIKey = groqKey
+                            }
+                        Text("音频片段会上传到 Groq 云端识别。Key 存在钥匙串里，不会写进工程。免费额度有限，用完自动退回苹果识别。")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Section("状态") {

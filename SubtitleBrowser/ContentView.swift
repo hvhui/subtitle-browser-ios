@@ -23,6 +23,7 @@ struct ContentView: View {
     @AppStorage("subtitleMode") private var modeRaw: String = SubtitleMode.chineseOnly.rawValue
     @AppStorage("subtitleDelay") private var delay: Double = 0
     @AppStorage("sourceLanguage") private var sourceLanguageRaw: String = SourceLanguage.japanese.rawValue
+    @AppStorage("recognitionEngine") private var engineRaw: String = RecognitionEngine.whisperJapanese.rawValue
 
     @State private var showSettings = false
     @State private var isEditingAddress = false
@@ -60,7 +61,8 @@ struct ContentView: View {
                          backgroundOpacity: $backgroundOpacity,
                          modeRaw: $modeRaw,
                          delay: $delay,
-                         sourceLanguageRaw: $sourceLanguageRaw)
+                         sourceLanguageRaw: $sourceLanguageRaw,
+                         engineRaw: $engineRaw)
                 .environmentObject(model)
                 .environmentObject(translator)
                 .presentationDetents([.medium, .large])
@@ -69,11 +71,25 @@ struct ContentView: View {
         .onChange(of: sourceLanguageRaw) { _ in
             model.engine.sourceLanguage = sourceLanguage
         }
+        .onChange(of: engineRaw) { _ in
+            applyEngine()
+        }
         .onAppear {
             model.engine.sourceLanguage = sourceLanguage
+            applyEngine()
         }
         .modifier(TranslationTaskModifier(sourceLanguage: sourceLanguage,
                                          translator: translator))
+    }
+
+    private func applyEngine() {
+        let engine = RecognitionEngine(rawValue: engineRaw) ?? .whisperJapanese
+        model.engine.recognitionEngine = engine
+        if engine.isWhisper {
+            // First-launch model download with progress in settings;
+            // failure falls back to Apple recognition per segment.
+            Task { try? await model.engine.whisper.prepare(engine: engine) }
+        }
     }
 
     // MARK: - Start page (Safari start-page feel)

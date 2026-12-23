@@ -27,6 +27,8 @@ final class SubtitleEngine: ObservableObject {
 
     var translator: TranslationService?
     var sourceLanguage: SourceLanguage = .japanese
+    var recognitionEngine: RecognitionEngine = .whisperJapanese
+    let whisper = WhisperService()
     /// Provided by BrowserModel: current video time in seconds.
     var currentTimeProvider: () -> Double = { 0 }
     var pageURLProvider: () -> URL? = { nil }
@@ -296,6 +298,30 @@ final class SubtitleEngine: ObservableObject {
     }
 
     private func recognize(url: URL) async -> String? {
+        if recognitionEngine.isWhisper {
+            do {
+                let text = try await whisper.transcribe(
+                    audioURL: url, engine: recognitionEngine,
+                    languageCode: sourceLanguage.translationCode)
+                if !text.isEmpty { return text }
+            } catch {
+                status = "Whisper 识别失败，这段用苹果识别：\(error.localizedDescription)"
+            }
+        } else if recognitionEngine.isCloud {
+            do {
+                let text = try await CloudRecognitionService.transcribe(
+                    audioURL: url, engine: recognitionEngine,
+                    languageCode: sourceLanguage.translationCode)
+                if !text.isEmpty { return text }
+                status = "云端识别这段没出文字，用苹果识别补上"
+            } catch {
+                status = "云端识别失败，这段用苹果识别：\(error.localizedDescription)"
+            }
+        }
+        return await recognizeApple(url: url)
+    }
+
+    private func recognizeApple(url: URL) async -> String? {
         guard speechAuthorized else { return nil }
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: sourceLanguage.rawValue)),
               recognizer.isAvailable else {
