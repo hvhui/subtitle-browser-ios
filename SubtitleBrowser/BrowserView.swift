@@ -232,39 +232,151 @@ struct BrowserView: UIViewRepresentable {
         } catch (e) {}
       }
 
-      // ---------- in-page fullscreen + subtitle overlay (top frame) ----------
-      var fsVideo = null, fsSaved = null;
+      // ---------- in-page fullscreen + subtitle overlay ----------
+      // Native fullscreen bypasses our overlay, so EVERY entry
+      // point (webkitEnterFullscreen, webkitEnterFullScreen,
+      // requestFullscreen variants, player container buttons) is
+      // redirected to a CSS fullscreen container that holds the
+      // video AND the subtitle box/button/panel inside it.
+      // If the video lives in an iframe, the top frame expands
+      // that iframe to fill the screen; overlay stays on top.
+      var fsVideo = null, fsSaved = null, fsContainer = null,
+          fsParent = null, fsNext = null, fsIframe = null, fsIframeSaved = null;
+      function moveOverlayInto(container) {
+        if (!isTop) return;
+        try {
+          var box = document.getElementById('curtain-subtitle');
+          var btn = document.getElementById('curtain-btn');
+          var panel = document.getElementById('curtain-panel');
+          [box, btn, panel].forEach(function(el) {
+            if (el && container) container.appendChild(el);
+          });
+          if (box) { box.style.position = 'absolute'; box.style.bottom = 'calc(40px + env(safe-area-inset-bottom))'; }
+          if (btn) { btn.style.position = 'absolute'; btn.style.bottom = 'calc(88px + env(safe-area-inset-bottom))'; }
+          if (panel) { panel.style.position = 'absolute'; panel.style.bottom = 'calc(140px + env(safe-area-inset-bottom))'; }
+        } catch (e) {}
+      }
+      function moveOverlayOut() {
+        if (!isTop || !document.body) return;
+        try {
+          ['curtain-subtitle','curtain-btn','curtain-panel'].forEach(function(id) {
+            var el = document.getElementById(id);
+            if (el) { el.style.position = 'fixed'; document.body.appendChild(el); }
+          });
+          var box = document.getElementById('curtain-subtitle');
+          if (box) box.style.bottom = '110px';
+          var btn = document.getElementById('curtain-btn');
+          if (btn) btn.style.bottom = '150px';
+          var panel = document.getElementById('curtain-panel');
+          if (panel) panel.style.bottom = '200px';
+        } catch (e) {}
+      }
       function enterPageFullscreen(v) {
         if (!v || fsVideo === v) return;
         exitPageFullscreen();
+        if (!isTop) {
+          // Ask top frame to expand our iframe full-screen.
+          try { window.parent.postMessage({ __curtainFs: true }, '*'); } catch (e) {}
+        }
         fsVideo = v;
+        fsParent = v.parentNode; fsNext = v.nextSibling;
         fsSaved = v.getAttribute('style') || '';
-        v.style.cssText += ';position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;z-index:2147483000!important;background:#000!important;object-fit:contain!important;';
+        fsContainer = document.createElement('div');
+        fsContainer.id = 'curtain-fs';
+        fsContainer.style.cssText = 'position:fixed!important;inset:0!important;width:100vw!important;height:100dvh!important;z-index:2147483000!important;background:#000!important;';
+        document.body.appendChild(fsContainer);
+        fsContainer.appendChild(v);
+        v.style.cssText += ';position:absolute!important;inset:0!important;width:100%!important;height:100%!important;max-width:none!important;max-height:none!important;background:#000!important;object-fit:contain!important;';
+        moveOverlayInto(fsContainer);
         document.documentElement.style.overflow = 'hidden';
         post({ type: 'pageFullscreen', on: true });
       }
       function exitPageFullscreen() {
+        if (!isTop) {
+          try { window.parent.postMessage({ __curtainFs: false }, '*'); } catch (e) {}
+        }
+        if (fsIframe) {
+          fsIframe.setAttribute('style', fsIframeSaved || '');
+          fsIframe = null; fsIframeSaved = null;
+          moveOverlayOut();
+        }
         if (!fsVideo) return;
+        moveOverlayOut();
+        if (fsParent) {
+          if (fsNext && fsNext.parentNode === fsParent) fsParent.insertBefore(fsVideo, fsNext);
+          else fsParent.appendChild(fsVideo);
+        }
         fsVideo.setAttribute('style', fsSaved || '');
-        fsVideo = null; fsSaved = null;
+        if (fsContainer) fsContainer.remove();
+        fsVideo = null; fsSaved = null; fsContainer = null;
+        fsParent = null; fsNext = null;
         document.documentElement.style.overflow = '';
         post({ type: 'pageFullscreen', on: false });
       }
       window.__curtainExitFullscreen = exitPageFullscreen;
+      // Subframe asked to go fullscreen: expand that iframe,
+      // keep subtitle overlay (in top frame) above it.
+      window.addEventListener('message', function(e) {
+        if (!e.data || typeof e.data.__curtainFs !== 'boolean') return;
+        if (e.data.__curtainFs) {
+          var frames = document.querySelectorAll('iframe');
+          for (var i = 0; i < frames.length; i++) {
+            if (frames[i].contentWindow === e.source) {
+              fsIframe = frames[i];
+              fsIframeSaved = fsIframe.getAttribute('style') || '';
+              fsIframe.style.cssText += ';position:fixed!important;inset:0!important;width:100vw!important;height:100dvh!important;z-index:2147482999!important;background:#000!important;border:none!important;';
+              document.documentElement.style.overflow = 'hidden';
+              var box = document.getElementById('curtain-subtitle');
+              if (box) box.style.bottom = 'calc(40px + env(safe-area-inset-bottom))';
+              var btn = document.getElementById('curtain-btn');
+              if (btn) btn.style.bottom = 'calc(88px + env(safe-area-inset-bottom))';
+              post({ type: 'pageFullscreen', on: true });
+              break;
+            }
+          }
+        } else if (fsIframe) {
+          exitPageFullscreen();
+        }
+      });
       try {
-        HTMLVideoElement.prototype.webkitEnterFullscreen = function() { enterPageFullscreen(this); };
+        var enterFS = function() { enterPageFullscreen(this); };
+        HTMLVideoElement.prototype.webkitEnterFullscreen = enterFS;
+        HTMLVideoElement.prototype.webkitEnterFullScreen = enterFS;
       } catch (e) {}
       try {
         var origReqFS = Element.prototype.requestFullscreen;
-        Element.prototype.requestFullscreen = function() {
-          var v = this.tagName === 'VIDEO' ? this : this.querySelector && this.querySelector('video');
+        var reqFS = function() {
+          var v = this.tagName === 'VIDEO' ? this
+            : (this.querySelector && this.querySelector('video'));
           if (v) { enterPageFullscreen(v); return Promise.resolve(); }
-          return origReqFS ? origReqFS.apply(this, arguments) : Promise.resolve();
+          // Container without video: still keep it in-page so
+          // overlay remains visible; never native fullscreen.
+          return Promise.resolve();
         };
-        if (Element.prototype.webkitRequestFullscreen) {
-          Element.prototype.webkitRequestFullscreen = Element.prototype.requestFullscreen;
-        }
+        Element.prototype.requestFullscreen = reqFS;
+        Element.prototype.webkitRequestFullscreen = reqFS;
+        Element.prototype.webkitRequestFullScreen = reqFS;
+        if (Element.prototype.mozRequestFullScreen) Element.prototype.mozRequestFullScreen = reqFS;
       } catch (e) {}
+      // If anything still reaches native fullscreen, leave it
+      // and switch to the CSS container with subtitles.
+      document.addEventListener('fullscreenchange', function() {
+        var el = document.fullscreenElement || document.webkitFullscreenElement;
+        if (el) {
+          var v = el.tagName === 'VIDEO' ? el
+            : (el.querySelector && el.querySelector('video')) || bestVideo();
+          try { document.exitFullscreen(); } catch (e) {}
+          try { document.webkitExitFullscreen(); } catch (e) {}
+          if (v) setTimeout(function() { enterPageFullscreen(v); }, 50);
+        }
+      }, true);
+      document.addEventListener('webkitfullscreenchange', function() {
+        if (document.webkitFullscreenElement) {
+          try { document.webkitExitFullscreen(); } catch (e) {}
+          var v = bestVideo();
+          if (v) setTimeout(function() { enterPageFullscreen(v); }, 50);
+        }
+      }, true);
 
       if (isTop) {
         var style = { fontSize: 21, opacity: 0.55 };
@@ -278,6 +390,7 @@ struct BrowserView: UIViewRepresentable {
           document.body.appendChild(box);
 
           btn = document.createElement('button');
+          btn.id = 'curtain-btn';
           btn.textContent = '字幕';
           btn.style.cssText = 'position:fixed;right:14px;bottom:150px;z-index:2147483647;border:none;border-radius:999px;padding:10px 16px;font-size:15px;font-weight:600;color:#fff;background:rgba(0,0,0,.55);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);';
           btn.addEventListener('click', function(e) {
@@ -287,6 +400,7 @@ struct BrowserView: UIViewRepresentable {
           document.body.appendChild(btn);
 
           panel = document.createElement('div');
+          panel.id = 'curtain-panel';
           panel.style.cssText = 'display:none;position:fixed;right:14px;bottom:200px;width:260px;z-index:2147483647;background:rgba(28,28,30,.92);color:#fff;border-radius:16px;padding:14px;font-family:-apple-system,sans-serif;font-size:14px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);';
           panel.innerHTML =
             '<div style="font-weight:700;margin-bottom:10px;">字幕调整</div>' +
@@ -323,8 +437,8 @@ struct BrowserView: UIViewRepresentable {
           span.style.display = 'inline-block';
           span.style.fontSize = style.fontSize + 'px';
           span.style.background = 'rgba(0,0,0,' + style.opacity + ')';
-          box.style.bottom = fsVideo ? '48px' : '110px';
-          btn.style.bottom = fsVideo ? '96px' : '150px';
+          box.style.bottom = fsVideo ? 'calc(40px + env(safe-area-inset-bottom))' : '110px';
+          btn.style.bottom = fsVideo ? 'calc(88px + env(safe-area-inset-bottom))' : '150px';
         };
         window.__curtainSetStyle = function(fontSize, opacity, delay, mode, engine) {
           ensureUI();
@@ -521,24 +635,15 @@ struct BrowserView: UIViewRepresentable {
           else if (v.mozCaptureStream) stream = v.mozCaptureStream();
         } catch (e) {}
         if (!stream || !stream.getAudioTracks().length) {
-          // WebAudio routing as last resort. createMediaElementSource
-          // can taint/silence cross-origin media, so also connect to
-          // destination to keep audible playback.
-          try {
-            var ctx = new (window.AudioContext || window.webkitAudioContext)();
-            var srcNode;
-            if (stream) srcNode = ctx.createMediaStreamSource(stream);
-            else srcNode = ctx.createMediaElementSource(v);
-            var dest = ctx.createMediaStreamDestination();
-            srcNode.connect(dest);
-            try { srcNode.connect(ctx.destination); } catch (e) {}
-            stream = dest.stream;
-            via = 'WebAudio+MediaRecorder（' + frameLabel() + '）';
-          } catch (e) {
-            throw { status: 0, via: 'captureStream/WebAudio',
-                    message: 'iOS WKWebView 不支持 captureStream 或无音轨：' + (e && e.message || e) };
-          }
+          // WebAudio createMediaElementSource is DISABLED: it
+          // reroutes/taints the element and silenced playback
+          // (user report 2026-12-23). captureStream only; it
+          // taps the stream without touching element output.
+          throw { status: 0, via: 'captureStream',
+                  message: 'captureStream 无音轨或 iOS 不支持（已禁用 WebAudio，避免视频没声音）' };
         }
+        // Safety: capture must never mute the playing video.
+        if (v.muted) v.muted = false;
         if (!window.MediaRecorder) {
           throw { status: 0, via: via, message: 'MediaRecorder 不可用' };
         }

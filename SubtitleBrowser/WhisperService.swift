@@ -18,6 +18,10 @@ final class WhisperService: ObservableObject {
     @Published var modelStatus: String = "Whisper 模型未加载"
     @Published var downloadProgress: Double? = nil
 
+    /// True only when model is downloaded AND loaded; recognition
+    /// must not block on a first-time download (use Apple instead).
+    var isReady: Bool { pipe != nil }
+
     private var pipe: WhisperKit?
     private var loadedEngine: RecognitionEngine?
     private var loadingTask: Task<WhisperKit, Error>?

@@ -23,7 +23,12 @@ struct HLSSegment {
 @MainActor
 final class SubtitleEngine: ObservableObject {
     @Published var cues: [SubtitleCue] = []
-    @Published var status: String = "还没检测到视频流"
+    @Published var status: String = "还没检测到视频流" {
+        didSet { statusSince = Date() }
+    }
+    /// When `status` last changed; pill shows elapsed so a stuck
+    /// stage is visible instead of silently hanging.
+    private(set) var statusSince = Date()
     @Published var streamURL: URL?
     /// Short phase for the status pill: 检测视频流中 / 已检测到 /
     /// 识别中 / 失败原因. `status` keeps the longer explanation.
@@ -533,6 +538,7 @@ final class SubtitleEngine: ObservableObject {
     // MARK: - Segment processing
 
     private func process(segment: HLSSegment) async {
+        status = "处理第 \(Int(segment.start)) 秒片段：提取音频…"
         do {
             if isDirectMedia {
                 guard let audioURL = await exportDirectSlice(segment: segment) else {
@@ -585,7 +591,13 @@ final class SubtitleEngine: ObservableObject {
             }
             return
         }
-        let chinese = await translator?.translate(text) ?? ""
+        status = "已识别，翻译中…（失败先显示原文）"
+        let chinese: String
+        if let translator {
+            chinese = (try? await withTimeout(8) { await translator.translate(text) }) ?? nil ?? ""
+        } else {
+            chinese = ""
+        }
         cues.append(SubtitleCue(start: segment.start, end: segment.end,
                                 original: text, chinese: chinese))
         cues.sort { $0.start < $1.start }
@@ -656,7 +668,7 @@ final class SubtitleEngine: ObservableObject {
     /// captureStream/MediaRecorder in-page recording of the
     /// currently playing audio (segment duration, real-time).
     private func captureSlice(segment: HLSSegment) async -> URL? {
-        status = "下载都拿不到，改用页面内录音（captureStream，实时录 \(Int(segment.duration)) 秒）…"
+        status = "下载都拿不到，改用页面内录音（captureStream，不影响播放声音，实时录 \(Int(segment.duration)) 秒）…"
         do {
             let result = try await pageCaptureProvider(segment.duration)
             status = "已用\(result.via)录到音频，正在识别…"
@@ -779,27 +791,63 @@ final class SubtitleEngine: ObservableObject {
         }
     }
 
+    /// Race an operation against a timeout; nil on timeout.
+    /// Every recognition stage is bounded so the queue can never
+    /// hang on one segment (previously Whisper download/inference
+    /// could block indefinitely with a frozen status).
+    private func withTimeout<T>(_ seconds: Double,
+                                _ op: @escaping () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await op() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw NSError(domain: "CurtainTimeout", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "超时（\(Int(seconds))秒）"])
+            }
+            guard let result = try await group.next() else {
+                throw CancellationError()
+            }
+            group.cancelAll()
+            return result
+        }
+    }
+
     private func recognize(url: URL) async -> String? {
         if recognitionEngine.isWhisper {
-            do {
-                let text = try await whisper.transcribe(
-                    audioURL: url, engine: recognitionEngine,
-                    languageCode: sourceLanguage.translationCode)
-                if !text.isEmpty { return text }
-            } catch {
-                status = "Whisper 识别失败，这段用苹果识别：\(error.localizedDescription)"
+            if !whisper.isReady {
+                // Never block a segment on first-time model
+                // download; Apple handles it, Whisper joins later.
+                let pct = whisper.downloadProgress.map { " \(Int($0 * 100))%" } ?? ""
+                status = "Whisper 模型下载/加载中\(pct)，这段先用苹果识别…"
+            } else {
+                do {
+                    status = "Whisper 识别中…"
+                    let text = try await withTimeout(25) { [whisper, recognitionEngine, sourceLanguage] in
+                        try await whisper.transcribe(
+                            audioURL: url, engine: recognitionEngine,
+                            languageCode: sourceLanguage.translationCode)
+                    }
+                    if !text.isEmpty { return text }
+                    status = "Whisper 这段没出文字，用苹果识别补上…"
+                } catch {
+                    status = "Whisper 识别失败/超时，这段用苹果识别：\(error.localizedDescription)"
+                }
             }
         } else if recognitionEngine.isCloud {
             do {
-                let text = try await CloudRecognitionService.transcribe(
-                    audioURL: url, engine: recognitionEngine,
-                    languageCode: sourceLanguage.translationCode)
+                status = "云端识别中…"
+                let text = try await withTimeout(20) { [recognitionEngine, sourceLanguage] in
+                    try await CloudRecognitionService.transcribe(
+                        audioURL: url, engine: recognitionEngine,
+                        languageCode: sourceLanguage.translationCode)
+                }
                 if !text.isEmpty { return text }
                 status = "云端识别这段没出文字，用苹果识别补上"
             } catch {
-                status = "云端识别失败，这段用苹果识别：\(error.localizedDescription)"
+                status = "云端识别失败/超时，这段用苹果识别：\(error.localizedDescription)"
             }
         }
+        status = "苹果识别中…"
         return await recognizeApple(url: url)
     }
 
@@ -831,7 +879,7 @@ final class SubtitleEngine: ObservableObject {
                 }
             }
             // Safety timeout so one bad segment cannot stall the queue.
-            DispatchQueue.global().asyncAfter(deadline: .now() + 25) {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
                 finish(nil)
             }
         }

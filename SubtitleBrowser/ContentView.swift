@@ -48,7 +48,7 @@ struct ContentView: View {
             // All tabs stay alive; only the active one is visible.
             ForEach(model.tabs) { tab in
                 BrowserView(tab: tab)
-                    .ignoresSafeArea(edges: .top)
+                    .ignoresSafeArea()
                     .opacity(tab.id == model.activeTabID ? 1 : 0)
                     .allowsHitTesting(tab.id == model.activeTabID)
             }
@@ -59,6 +59,14 @@ struct ContentView: View {
                 errorPage(error)
             }
 
+            if isEditingAddress {
+                // Tap anywhere above the keyboard dismisses it.
+                Color.clear
+                    .contentShape(Rectangle())
+                    .ignoresSafeArea()
+                    .onTapGesture { dismissKeyboard() }
+            }
+
             // Subtitle text itself lives in the page DOM overlay
             // (visible in in-page fullscreen too); native layer
             // only shows the detection status pill.
@@ -66,7 +74,7 @@ struct ContentView: View {
                 Spacer()
                 if model.videoState.hasVideo && !isEditingAddress {
                     statusPill
-                        .padding(.bottom, 12)
+                        .padding(.bottom, 6)
                 }
                 bottomChrome
             }
@@ -133,6 +141,14 @@ struct ContentView: View {
                                          translator: translator))
     }
 
+    private func dismissKeyboard() {
+        addressFocused = false
+        isEditingAddress = false
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil, from: nil, for: nil)
+    }
+
     private func applyEngine() {
         let engine = RecognitionEngine(rawValue: engineRaw) ?? .whisperJapanese
         model.engine.recognitionEngine = engine
@@ -166,13 +182,13 @@ struct ContentView: View {
                 Image(systemName: model.engine.cues.isEmpty
                       ? "captions.bubble" : "captions.bubble.fill")
                 Text(statusPillText)
-                    .font(.caption)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                    .font(.caption2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .frame(maxWidth: 340, minHeight: 44)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .frame(maxWidth: 300, minHeight: 32)
             .background(Color(.systemBackground).opacity(0.92),
                         in: Capsule())
             .shadow(color: .black.opacity(0.18), radius: 8, y: 2)
@@ -182,6 +198,13 @@ struct ContentView: View {
     }
 
     private var statusPillText: String {
+        // Elapsed seconds make a stuck stage visible at a glance.
+        let elapsed = Int(Date().timeIntervalSince(model.engine.statusSince))
+        let suffix = elapsed >= 10 ? "（\(elapsed)s）" : ""
+        return baseStatusPillText + suffix
+    }
+
+    private var baseStatusPillText: String {
         let engine = model.engine
         if engine.recognitionEngine.isWhisper,
            engine.whisper.downloadProgress != nil {
@@ -250,6 +273,8 @@ struct ContentView: View {
                 }
                 .frame(maxWidth: .infinity)
             }
+            .scrollDismissesKeyboard(.immediately)
+            .onTapGesture { if isEditingAddress { dismissKeyboard() } }
         }
     }
 
@@ -337,15 +362,10 @@ struct ContentView: View {
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
-            .background {
-                if isEditingAddress {
-                    // Opaque sheet behind suggestions+address so the
-                    // start page cannot bleed through the chrome.
-                    Color(.systemBackground)
-                        .ignoresSafeArea(edges: .bottom)
-                        .shadow(color: .black.opacity(0.15), radius: 12, y: -2)
-                }
-            }
+            // Safari-style: NO strip/background behind the chrome.
+            // Address capsule and toolbar buttons float as their
+            // own glass shapes; page content shows through to the
+            // very bottom edge.
         }
     }
 
@@ -484,7 +504,7 @@ struct ContentView: View {
     private var addressPill: some View {
         ZStack {
             if isEditingAddress {
-                HStack(spacing: 6) {
+                HStack(spacing: 2) {
                     pageMenu
                     TextField("搜索或输入网址", text: addressBinding)
                         .font(.body)
@@ -504,11 +524,16 @@ struct ContentView: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
-                                .frame(width: 44, height: 52)
+                                .frame(width: 36, height: 52)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel("清除")
                     }
+                    Button("取消") { dismissKeyboard() }
+                        .font(.body)
+                        .frame(minWidth: 44, minHeight: 52)
+                        .contentShape(Rectangle())
+                        .accessibilityLabel("取消编辑")
                 }
                 .padding(.horizontal, 8)
             } else {

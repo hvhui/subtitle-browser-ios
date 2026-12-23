@@ -75,11 +75,12 @@ final class PageFetchBridge {
             command["range"] = "bytes=\(rangeStart)-\(rangeEnd)"
         }
         return try await run(command: command, fileExtension: fileExtension,
-                             timeout: 180)
+                             timeout: 90)
     }
 
     /// Last resort: record the playing video's audio in-page via
-    /// captureStream + MediaRecorder (WebAudio routing if needed).
+    /// captureStream + MediaRecorder only. WebAudio routing is
+    /// disabled (it silenced playback).
     /// Real-time: records `seconds` of whatever is playing now.
     func captureAudio(seconds: Double) async throws -> PageFetchResult {
         let command: [String: Any] = [
@@ -90,7 +91,7 @@ final class PageFetchBridge {
             "broadcast": false
         ]
         return try await run(command: command, fileExtension: "m4a",
-                             timeout: seconds + 30)
+                             timeout: seconds + 15)
     }
 
     private func run(command: [String: Any], fileExtension: String,
@@ -178,15 +179,30 @@ final class PageFetchBridge {
             item.finished = true
             pending[id] = nil
             try? item.handle?.close()
+            // Recorded chunks may be webm/mp4 despite .m4a name;
+            // rename by reported content type so AVFoundation /
+            // Apple recognition see the real container.
+            let ctype = (message["contentType"] as? String ?? item.contentType).lowercased()
+            let realExt: String? = ctype.contains("webm") ? "webm"
+                : (ctype.contains("mp4") ? "mp4"
+                : (ctype.contains("mpeg") ? "mp3" : nil))
+            var finalFile = item.file
+            if let realExt, item.file.pathExtension.lowercased() != realExt {
+                let renamed = item.file.deletingPathExtension()
+                    .appendingPathExtension(realExt)
+                if (try? FileManager.default.moveItem(at: item.file, to: renamed)) != nil {
+                    finalFile = renamed
+                }
+            }
             let result = PageFetchResult(
-                file: item.file,
+                file: finalFile,
                 total: (message["total"] as? NSNumber)?.int64Value ?? item.received,
                 status: message["status"] as? Int ?? item.status,
                 via: message["via"] as? String ?? item.via,
                 contentType: message["contentType"] as? String ?? item.contentType,
                 truncated: message["truncated"] as? Bool ?? false)
             if item.received == 0 {
-                try? FileManager.default.removeItem(at: item.file)
+                try? FileManager.default.removeItem(at: finalFile)
                 item.continuation?.resume(throwing: NSError(
                     domain: "PageFetch", code: 2,
                     userInfo: [NSLocalizedDescriptionKey:
