@@ -3,6 +3,13 @@ import SwiftUI
 import Translation
 #endif
 
+/// Curtain — iOS 26 Liquid Glass, Safari-style browser chrome:
+/// full-bleed web content with floating glass controls at the bottom
+/// (back/forward capsule, address capsule, circular share/captions
+/// buttons inside a GlassEffectContainer so they blend/morph like
+/// system Liquid Glass), 44pt+ touch targets, automatic dark mode.
+/// Subtitle text keeps its user-adjustable solid background for
+/// readability instead of glass. No corner badges. Requires iOS 26.
 struct ContentView: View {
     @EnvironmentObject var model: BrowserModel
     @EnvironmentObject var translator: TranslationService
@@ -14,7 +21,8 @@ struct ContentView: View {
     @AppStorage("sourceLanguage") private var sourceLanguageRaw: String = SourceLanguage.japanese.rawValue
 
     @State private var showSettings = false
-    @State private var showStatus = false
+    @State private var isEditingAddress = false
+    @FocusState private var addressFocused: Bool
 
     private var mode: SubtitleMode {
         SubtitleMode(rawValue: modeRaw) ?? .chineseOnly
@@ -29,26 +37,19 @@ struct ContentView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            addressBar
-            ZStack(alignment: .bottom) {
-                BrowserView()
-                subtitleOverlay
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 18)
+        ZStack(alignment: .bottom) {
+            BrowserView()
+                .ignoresSafeArea(edges: .top)
+
+            if model.currentURL == nil && !model.isLoading {
+                startPage
             }
-            if showStatus {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(model.pageStatus)
-                    Text(model.engine.status)
-                    Text(translator.statusNote)
-                }
-                .font(.footnote)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .background(.thinMaterial)
-            }
-            bottomBar
+
+            subtitleOverlay
+                .padding(.horizontal, 16)
+                .padding(.bottom, 104)
+
+            bottomChrome
         }
         .sheet(isPresented: $showSettings) {
             SettingsView(fontSize: $fontSize,
@@ -58,6 +59,8 @@ struct ContentView: View {
                          sourceLanguageRaw: $sourceLanguageRaw)
                 .environmentObject(model)
                 .environmentObject(translator)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
         .onChange(of: sourceLanguageRaw) { _ in
             model.engine.sourceLanguage = sourceLanguage
@@ -69,52 +72,196 @@ struct ContentView: View {
                                          translator: translator))
     }
 
-    // MARK: - Bars
+    // MARK: - Start page (Safari start-page feel)
 
-    private var addressBar: some View {
-        HStack(spacing: 8) {
-            TextField("粘贴影片链接", text: $model.addressText)
-                .textFieldStyle(.roundedBorder)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.go)
-                .onSubmit { model.openAddress() }
-            Button("打开") { model.openAddress() }
-                .buttonStyle(.borderedProminent)
-                .frame(minHeight: 44)
+    private var startPage: some View {
+        ZStack {
+            LinearGradient(colors: [Color.accentColor.opacity(0.18),
+                                    Color(.systemBackground),
+                                    Color.accentColor.opacity(0.08)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+                .ignoresSafeArea()
+            VStack(spacing: 16) {
+                Spacer()
+                Image(systemName: "captions.bubble.fill")
+                    .font(.system(size: 44))
+                    .foregroundStyle(.tint)
+                    .frame(width: 96, height: 96)
+                    .glassEffect(.regular, in: Circle())
+                    .accessibilityHidden(true)
+                Text("Curtain")
+                    .font(.largeTitle.bold())
+                Text("打开影片，字幕自动跟上")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                Text("在下方地址栏粘贴影片链接，日语或英语原声会识别并翻译成中文，叠在画面下方。戴耳机看也可以。")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 16)
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    .padding(.horizontal, 28)
+                Spacer()
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
     }
 
-    private var bottomBar: some View {
-        HStack(spacing: 4) {
-            Button { model.goBack() } label: {
-                Image(systemName: "chevron.left").frame(width: 44, height: 44)
+    // MARK: - Safari-style bottom chrome
+
+    private var bottomChrome: some View {
+        VStack(spacing: 0) {
+            if model.isLoading {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 6)
             }
-            .disabled(!model.canGoBack)
+            GlassEffectContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    // Back / forward glass capsule
+                    HStack(spacing: 0) {
+                        chromeButton("chevron.left", label: "后退", enabled: model.canGoBack) {
+                            model.goBack()
+                        }
+                        chromeButton("chevron.right", label: "前进", enabled: model.canGoForward) {
+                            model.goForward()
+                        }
+                    }
+                    .glassEffect(.regular.interactive(), in: Capsule())
 
-            Button { model.goForward() } label: {
-                Image(systemName: "chevron.right").frame(width: 44, height: 44)
+                    addressPill
+                        .glassEffect(.regular.interactive(), in: Capsule())
+
+                    if let url = model.currentURL {
+                        ShareLink(item: url) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 17, weight: .medium))
+                                .frame(width: 52, height: 52)
+                                .contentShape(Circle())
+                        }
+                        .glassEffect(.regular.interactive(), in: Circle())
+                        .accessibilityLabel("分享")
+                    } else {
+                        chromeCircleButton("square.and.arrow.up", label: "分享", enabled: false) {}
+                    }
+
+                    chromeCircleButton("captions.bubble", label: "字幕设置", enabled: true) {
+                        showSettings = true
+                    }
+                }
             }
-            .disabled(!model.canGoForward)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+        }
+    }
 
-            Button { model.reload() } label: {
-                Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
-            }
+    /// Circular Liquid Glass toolbar button (share / captions).
+    private func chromeCircleButton(_ symbol: String, label: String, enabled: Bool,
+                                    action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 17, weight: .medium))
+                .frame(width: 52, height: 52)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Circle())
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
+        .accessibilityLabel(label)
+    }
 
-            Spacer()
+    private func chromeButton(_ symbol: String, label: String, enabled: Bool,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 17, weight: .medium))
+                .frame(width: 44, height: 52)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
+        .accessibilityLabel(label)
+    }
 
-            Button { showStatus.toggle() } label: {
-                Image(systemName: "info.circle").frame(width: 44, height: 44)
-            }
+    /// Center address pill: lock + host when browsing (tap to edit),
+    /// full text field while editing, reload/stop on the trailing edge.
+    private var addressPill: some View {
+        HStack(spacing: 6) {
+            if isEditingAddress {
+                TextField("搜索或输入网址", text: $model.addressText)
+                    .font(.body)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.go)
+                    .focused($addressFocused)
+                    .onSubmit {
+                        isEditingAddress = false
+                        model.openAddress()
+                    }
+                if !model.addressText.isEmpty {
+                    Button {
+                        model.addressText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 52)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("清除")
+                }
+            } else {
+                Button {
+                    isEditingAddress = true
+                    addressFocused = true
+                } label: {
+                    HStack(spacing: 5) {
+                        if model.currentURL?.scheme == "https" {
+                            Image(systemName: "lock.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(addressLabel)
+                            .font(.body)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("地址，点按编辑")
 
-            Button { showSettings = true } label: {
-                Image(systemName: "textformat.size").frame(width: 44, height: 44)
+                Button {
+                    model.reload()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 15, weight: .medium))
+                        .frame(width: 36, height: 52)
+                        .contentShape(Rectangle())
+                }
+                .disabled(model.currentURL == nil)
+                .opacity(model.currentURL == nil ? 0.35 : 1)
+                .accessibilityLabel("重新载入")
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, minHeight: 52)
+        .onChange(of: addressFocused) { focused in
+            if !focused { isEditingAddress = false }
+        }
+    }
+
+    private var addressLabel: String {
+        guard let url = model.currentURL, let host = url.host, !host.isEmpty else {
+            return "搜索或输入网址"
+        }
+        return host
     }
 
     // MARK: - Subtitle overlay (approved prototype style)
