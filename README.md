@@ -99,3 +99,14 @@ cloudflare-worker/worker.js  Cloudflare Worker 示例（Workers AI Whisper，Bea
 ```
 
 第三方依赖：WhisperKit Swift Package（Argmax，MIT，`argmaxinc/argmax-oss-swift`），构建时由 Xcode 自动拉取；模型首次运行时从 Hugging Face 下载。部署目标 iOS 26.0（Liquid Glass 界面），构建需要 Xcode 26 SDK。
+
+## 本次大修（首页/AA/粘贴网址/防跳转/视频流/全屏字幕）
+
+- **首页**：去掉「最近浏览/最近搜索」区块；地址栏点开时不显示任何补全列表，开始输入后才出建议；建议列表和编辑区背景全不透明，起始页不再透出来叠影。
+- **AA 图标**：改成 Safari 式小 A + 大 A、灰色、基线对齐（不再是蓝色粗体同号 AA）。
+- **粘贴网址直接打开、绝不走搜索**：点地址栏先清空编辑区，粘贴不会拼到旧网址后面。解析器从粘贴文本里提取第一个网址，处理 http/https、www.、裸域名带路径/查询/锚点/端口、百分号编码、中文路径、末尾中英文标点。例子：`看这个 https://example.com/a?b=1。`、`www.bilibili.com/video/BV1xx/`、`bilibili.com:443/video`、`example.com/%E4%B8%AD%E6%96%87` 都直接打开；只有纯文字（有空格或没有域名后缀）才走所选搜索引擎。
+- **防强制跳 App（加强）**：原生导航策略取消一切非 http(s) scheme；页面内再拦点击、window.open、location.assign/replace、location.href 赋值（尽力）、表单 action、iframe src、meta refresh 跳 App；拦截时状态里提示。正常网页跳转/登录不受影响。注：https 通用链接在 WKWebView 内本来就页内打开。
+- **视频流检测（大改）**：注入脚本钩 fetch/XHR（相对地址自动补全）、performance 资源、`<video>/<source>` src、media src 赋值、MediaSource/blob（MSE 会如实提示）、扫描 DOM 与内联脚本里的流地址；支持 .m3u8（HLS）、直链 .mp4/.m4a/.mp3（AVAsset 范围请求按 15 秒切片提取音频，不用整片下载）、.mpd（DASH 仅显式分片列表，模板/加密不支持）。播放视频时画面下方有状态条：检测视频流中/已检测到/识别中/具体失败原因，点按打开字幕快速调整。Whisper 模型准备会触发且进度/错误可见，失败自动退回苹果识别。
+- **全屏字幕**：字幕层和「字幕」按钮注入页面 DOM，点全屏改为页内全屏（视频铺满、字幕和按钮都在），不再进原生全屏把字幕藏掉。按钮打开页内快速面板：字号、背景不透明度、延迟、显示模式、识别引擎、退出全屏，与 App 设置同步。
+
+诚实限制：DRM 加密、MSE/blob 且不暴露流地址、CDN token 绑定浏览器会话/拒范围请求、Cloudflare 人机验证的站，仍可能检测不到流或下载失败——状态条会写明卡在哪一步，而不是假装在识别。
