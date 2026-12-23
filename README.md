@@ -119,3 +119,12 @@ cloudflare-worker/worker.js  Cloudflare Worker 示例（Workers AI Whisper，Bea
 - 页面暴露多个流地址时全部记为候选（HLS > 直链 > DASH）；当前流连续失败自动换下一个，不再死等。
 - 失败状态写明具体原因：HTTP 代码、无权限（需 Referer/Cookie/链接过期）、不支持范围请求、文件过大、读不出音轨等。
 - 地址栏左侧菜单图标改为滑杆（页面菜单），不再用 AA。
+
+## 页面内抓取（CDN 对原生下载 403 时）+ App 图标
+
+- 有些 CDN（如 gaze.red）对原生 URLSession/AVFoundation 一律 403（带 Referer/Cookie/UA 也拒），但页面自己的播放器能播。此时改让**页面自己抓流**：原生通过 JS bridge 发命令，页面用 `fetch(credentials:'include')`（带 Range）/ XHR arraybuffer / 整片 fetch 依次尝试，no-cors 只做 opaque 探测；数据以约 256KB base64 分块传回原生拼成临时文件再提取音频。状态条会写明用的哪条路（页面内 fetch/XHR、主框架/子框架）。
+- 命令先发给报告流地址的那个框架（播放器常在子框架/iframe 里，注入脚本跑在所有框架，顶层用 postMessage 路由进子框架）；2.5 秒没回应就广播所有框架，先开始的赢、其余取消。
+- 直链、HLS 分片列表、HLS 分片都接了页面内抓取作为主要回退；原生下载链保留在后面。直链整片上限 300MB（截断也会先试切片），分片上限 64MB。
+- 最后手段：页面内 `captureStream()+MediaRecorder` 实时录正在播放的音频，captureStream 不可用时试 WebAudio 路由。注意 iOS WKWebView 对 captureStream 的支持不确定，DRM/跨域 taint 时可能录到 0 字节，状态会写明；录音是实时的，只在片段接近当前播放位置时用。
+- 地址栏左侧页面菜单滑杆图标改为 primary 深色（与其它图标一致），不再是淡色。
+- App 图标：`Assets.xcassets/AppIcon.appiconset`（1024 图标 + Contents.json），`project.yml` 已配置 `ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon` 并把 Assets.xcassets 加入 sources，XcodeGen/Codemagic 直接打包。
