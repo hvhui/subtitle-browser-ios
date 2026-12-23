@@ -81,6 +81,23 @@ struct BrowserView: UIViewRepresentable {
         }
       }
 
+      // Block tap-through to native apps (bilibili://, intent://,
+      // itms-apps:// …): stay on the web page. Native navigation
+      // policy cancels these too; intercepting the click also stops
+      // JS timers some sites start alongside the app link.
+      document.addEventListener('click', function(e) {
+        var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        if (!a) return;
+        var href = a.getAttribute('href') || '';
+        var m = href.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+        if (!m) return;
+        var scheme = m[1].toLowerCase();
+        if (['http','https','about','data','blob','javascript'].indexOf(scheme) === -1) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }, true);
+
       setInterval(scan, 1000);
       document.addEventListener('DOMContentLoaded', scan);
     })();

@@ -80,3 +80,47 @@ extension RecognitionEngine {
     var isWhisper: Bool { self == .whisperJapanese || self == .whisperTurbo }
     var isCloud: Bool { self == .cloudflare || self == .groq }
 }
+
+/// Selectable search engine for address-bar searches (common in China
+/// first). Persisted in UserDefaults by BrowserModel.
+enum SearchEngine: String, CaseIterable, Identifiable {
+    case bing = "bing"
+    case baidu = "baidu"
+    case google = "google"
+    case duckduckgo = "duckduckgo"
+    case sogou = "sogou"
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .bing: return "必应 Bing"
+        case .baidu: return "百度"
+        case .google: return "Google"
+        case .duckduckgo: return "DuckDuckGo"
+        case .sogou: return "搜狗"
+        }
+    }
+    func searchURL(query: String) -> URL? {
+        let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        switch self {
+        case .bing: return URL(string: "https://www.bing.com/search?q=\(q)")
+        case .baidu: return URL(string: "https://www.baidu.com/s?wd=\(q)")
+        case .google: return URL(string: "https://www.google.com/search?q=\(q)")
+        case .duckduckgo: return URL(string: "https://duckduckgo.com/?q=\(q)")
+        case .sogou: return URL(string: "https://www.sogou.com/web?query=\(q)")
+        }
+    }
+}
+
+/// Mobile vs desktop site, Safari "AA" menu style. Per-tab state;
+/// the default for new tabs is persisted.
+enum SiteMode: String, CaseIterable, Identifiable {
+    case mobile = "mobile"
+    case desktop = "desktop"
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .mobile: return "手机版网站"
+        case .desktop: return "电脑版网站"
+        }
+    }
+}

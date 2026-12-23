@@ -25,6 +25,7 @@ struct ContentView: View {
     @State private var showTabs = false
     @State private var showLibrary = false
     @State private var isEditingAddress = false
+    @State private var showInitialSuggestions = false
     @FocusState private var addressFocused: Bool
 
     private var mode: SubtitleMode {
@@ -233,6 +234,9 @@ struct ContentView: View {
             }
             GlassEffectContainer(spacing: 10) {
                 VStack(spacing: 8) {
+                    if isEditingAddress {
+                        suggestionList
+                    }
                     addressPill
                         .glassEffect(.regular.interactive(), in: Capsule())
                     HStack(spacing: 10) {
@@ -333,33 +337,112 @@ struct ContentView: View {
                 set: { model.activeTab.addressText = $0 })
     }
 
-    private var addressPill: some View {
-        HStack(spacing: 6) {
-            if isEditingAddress {
-                TextField("搜索或输入网址", text: addressBinding)
-                    .font(.body)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.go)
-                    .focused($addressFocused)
-                    .onSubmit {
-                        isEditingAddress = false
-                        model.openAddress()
-                    }
-                if !model.activeTab.addressText.isEmpty {
-                    Button {
-                        model.activeTab.addressText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                            .frame(width: 44, height: 52)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("清除")
+    /// Safari AA menu: mobile/desktop site + search engine choice.
+    private var pageMenu: some View {
+        Menu {
+            Picker("网站版本", selection: Binding(
+                get: { model.activeTab.siteMode },
+                set: { model.setSiteMode($0) })) {
+                ForEach(SiteMode.allCases) { mode in
+                    Label(mode.label,
+                          systemImage: mode == .desktop ? "desktopcomputer" : "iphone")
+                        .tag(mode)
                 }
+            }
+            Picker("搜索引擎", selection: $model.searchEngine) {
+                ForEach(SearchEngine.allCases) { engine in
+                    Text(engine.label).tag(engine)
+                }
+            }
+        } label: {
+            Text("AA")
+                .font(.subheadline.weight(.semibold))
+                .frame(width: 44, height: 52)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("页面菜单，手机版或电脑版、搜索引擎")
+    }
+
+    /// Autocomplete above the chrome while editing: direct/search,
+    /// matching bookmarks + history; on first opening, recents.
+    private var suggestionList: some View {
+        let items = model.suggestions(for: model.activeTab.addressText,
+                                      initial: showInitialSuggestions)
+        return Group {
+            if !items.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(items) { item in
+                        Button {
+                            isEditingAddress = false
+                            addressFocused = false
+                            showInitialSuggestions = false
+                            model.open(url: item.url)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: item.symbol)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.title).font(.body).lineLimit(1)
+                                    Text(item.subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                            }
+                            .frame(minHeight: 48)
+                            .padding(.horizontal, 14)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        if item.id != items.last?.id {
+                            Divider().padding(.leading, 50)
+                        }
+                    }
+                }
+                .background(.regularMaterial,
+                            in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            }
+        }
+    }
+
+    private var addressPill: some View {
+        ZStack {
+            if isEditingAddress {
+                HStack(spacing: 6) {
+                    pageMenu
+                    TextField("搜索或输入网址", text: addressBinding)
+                        .font(.body)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.go)
+                        .focused($addressFocused)
+                        .onSubmit {
+                            isEditingAddress = false
+                            showInitialSuggestions = false
+                            model.openAddress()
+                        }
+                    if !model.activeTab.addressText.isEmpty {
+                        Button {
+                            model.activeTab.addressText = ""
+                            showInitialSuggestions = true
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 44, height: 52)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("清除")
+                    }
+                }
+                .padding(.horizontal, 8)
             } else {
+                // Lock + host truly centered like Safari; AA menu
+                // leading, reload trailing, neither shifts the center.
                 Button {
+                    showInitialSuggestions = true
                     isEditingAddress = true
                     addressFocused = true
                 } label: {
@@ -377,30 +460,52 @@ struct ContentView: View {
                             .font(.body)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                        if model.activeTab.siteMode == .desktop {
+                            Image(systemName: "desktopcomputer")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .frame(maxWidth: .infinity, minHeight: 52)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("地址，点按编辑")
-
-                Button {
-                    if model.isLoading { model.stopLoading() } else { model.reload() }
-                } label: {
-                    Image(systemName: model.isLoading ? "xmark" : "arrow.clockwise")
-                        .font(.subheadline.weight(.medium))
-                        .frame(width: 44, height: 52)
-                        .contentShape(Rectangle())
+                .contextMenu {
+                    Button {
+                        model.setSiteMode(model.activeTab.siteMode == .desktop ? .mobile : .desktop)
+                    } label: {
+                        Label(model.activeTab.siteMode == .desktop ? "切换手机版网站" : "切换电脑版网站",
+                              systemImage: model.activeTab.siteMode == .desktop ? "iphone" : "desktopcomputer")
+                    }
                 }
-                .disabled(!model.activeTab.hasStartedNavigation)
-                .opacity(model.activeTab.hasStartedNavigation ? 1 : 0.35)
-                .accessibilityLabel(model.isLoading ? "停止" : "重新载入")
+
+                HStack {
+                    pageMenu
+                    Spacer()
+                    Button {
+                        if model.isLoading { model.stopLoading() } else { model.reload() }
+                    } label: {
+                        Image(systemName: model.isLoading ? "xmark" : "arrow.clockwise")
+                            .font(.subheadline.weight(.medium))
+                            .frame(width: 44, height: 52)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(!model.activeTab.hasStartedNavigation)
+                    .opacity(model.activeTab.hasStartedNavigation ? 1 : 0.35)
+                    .accessibilityLabel(model.isLoading ? "停止" : "重新载入")
+                }
+                .padding(.horizontal, 8)
             }
         }
-        .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, minHeight: 52)
         .onChange(of: addressFocused) { focused in
             if !focused { isEditingAddress = false }
+        }
+        .onChange(of: model.activeTab.addressText) { _ in
+            if isEditingAddress && addressFocused {
+                showInitialSuggestions = false
+            }
         }
     }
 

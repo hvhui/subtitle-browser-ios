@@ -25,6 +25,23 @@ struct HistoryItem: Codable, Identifiable, Equatable {
     var host: String { url?.host ?? urlString }
 }
 
+struct AddressSuggestion: Identifiable, Equatable {
+    enum Kind { case direct, search, bookmark, history }
+    let id = UUID()
+    var kind: Kind
+    var title: String
+    var subtitle: String
+    var url: URL
+    var symbol: String {
+        switch kind {
+        case .direct: return "globe"
+        case .search: return "magnifyingglass"
+        case .bookmark: return "book.fill"
+        case .history: return "clock"
+        }
+    }
+}
+
 // MARK: - One tab (own WKWebView; private tabs get a non-persistent store)
 
 @MainActor
@@ -42,6 +59,10 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
     @Published var hasStartedNavigation = false
     @Published var errorMessage: String?
     @Published var snapshot: UIImage?
+    @Published var siteMode: SiteMode
+
+    static let mobileUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
+    static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 
     var videoState = VideoState()
     private var failedURL: URL?
@@ -52,10 +73,14 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
     var onMessage: ((BrowserTab, [String: Any]) -> Void)?
     var onDidFinish: ((BrowserTab) -> Void)?
     var onStateChange: ((BrowserTab) -> Void)?
+    var onBlockedScheme: ((BrowserTab, String) -> Void)?
 
-    init(isPrivate: Bool) {
+    init(isPrivate: Bool, siteMode: SiteMode = .mobile) {
         self.isPrivate = isPrivate
+        self.siteMode = siteMode
         let configuration = WKWebViewConfiguration()
+        configuration.defaultWebpagePreferences.preferredContentMode =
+            siteMode == .desktop ? .desktop : .mobile
         configuration.allowsInlineMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.allowsPictureInPictureMediaPlayback = true
@@ -78,8 +103,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
-        // Current iPhone Safari UA (old iOS 17 UA tripped bot checks).
-        webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
+        applyUserAgent()
     }
 
     var displayTitle: String {
@@ -116,6 +140,24 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
             errorMessage = nil
             webView.reload()
         }
+    }
+
+    private func applyUserAgent() {
+        webView.customUserAgent = siteMode == .desktop
+            ? Self.desktopUserAgent : Self.mobileUserAgent
+    }
+
+    /// Safari AA-menu behaviour: switch UA + content mode, then reload
+    /// so the site serves the other layout. No-op reload on start page.
+    func setSiteMode(_ mode: SiteMode) {
+        guard mode != siteMode else { return }
+        siteMode = mode
+        applyUserAgent()
+        if hasStartedNavigation {
+            errorMessage = nil
+            webView.reloadFromOrigin()
+        }
+        onStateChange?(self)
     }
 
     func captureSnapshot() {
@@ -161,19 +203,35 @@ extension BrowserTab: WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler
         Task { @MainActor in self.onMessage?(self, body) }
     }
 
+    // Preferences overload: also pins mobile/desktop content mode.
+    // (Implementing this replaces the plain decidePolicyFor variant.)
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationAction: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+                 preferences: WKWebpagePreferences,
+                 decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+        preferences.preferredContentMode = siteMode == .desktop ? .desktop : .mobile
         guard let url = navigationAction.request.url,
               let scheme = url.scheme?.lowercased() else {
-            decisionHandler(.allow)
+            decisionHandler(.allow, preferences)
+            return
+        }
+        if navigationAction.shouldPerformDownload {
+            // Downloads would leave the page; stay put instead.
+            decisionHandler(.cancel, preferences)
             return
         }
         if ["http", "https", "about", "data", "blob", "file"].contains(scheme) {
-            decisionHandler(.allow)
+            // Normal web navigation (incl. http redirects / login
+            // flows) is untouched. Note: universal links to https
+            // URLs load in-page in WKWebView; only custom app
+            // schemes can force-jump out, and those are cancelled.
+            decisionHandler(.allow, preferences)
         } else {
-            // tel:/mailto:/app schemes: don't leave the browser silently.
-            decisionHandler(.cancel)
+            // bilibili://, intent://, itms-apps://, tel:, mailto: …
+            // Sites love auto-redirecting to their app; cancel and
+            // stay on the web page.
+            Task { @MainActor in self.onBlockedScheme?(self, scheme) }
+            decisionHandler(.cancel, preferences)
         }
     }
 
@@ -212,7 +270,12 @@ extension BrowserTab: WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
         if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-            Task { @MainActor in self.load(url) }
+            let scheme = url.scheme?.lowercased() ?? ""
+            if ["http", "https", "about", "data", "blob"].contains(scheme) {
+                Task { @MainActor in self.load(url) }
+            } else {
+                Task { @MainActor in self.onBlockedScheme?(self, scheme) }
+            }
         }
         return nil
     }
@@ -237,6 +300,15 @@ final class BrowserModel: NSObject, ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
     private static let bookmarksKey = "curtain.bookmarks"
     private static let historyKey = "curtain.history"
+    private static let searchEngineKey = "curtain.searchEngine"
+    private static let defaultSiteModeKey = "curtain.defaultSiteMode"
+
+    @Published var searchEngine: SearchEngine = .bing {
+        didSet { UserDefaults.standard.set(searchEngine.rawValue, forKey: Self.searchEngineKey) }
+    }
+    @Published var defaultSiteMode: SiteMode = .mobile {
+        didSet { UserDefaults.standard.set(defaultSiteMode.rawValue, forKey: Self.defaultSiteModeKey) }
+    }
 
     var activeTab: BrowserTab {
         if let tab = tabs.first(where: { $0.id == activeTabID }) { return tab }
@@ -256,6 +328,10 @@ final class BrowserModel: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        if let raw = UserDefaults.standard.string(forKey: Self.searchEngineKey),
+           let engine = SearchEngine(rawValue: raw) { searchEngine = engine }
+        if let raw = UserDefaults.standard.string(forKey: Self.defaultSiteModeKey),
+           let mode = SiteMode(rawValue: raw) { defaultSiteMode = mode }
         bookmarks = Self.load([BookmarkItem].self, key: Self.bookmarksKey) ?? []
         history = Self.load([HistoryItem].self, key: Self.historyKey) ?? []
         engine.currentTimeProvider = { [weak self] in
@@ -273,7 +349,7 @@ final class BrowserModel: NSObject, ObservableObject {
     }
 
     private func makeTab(isPrivate: Bool) -> BrowserTab {
-        let tab = BrowserTab(isPrivate: isPrivate)
+        let tab = BrowserTab(isPrivate: isPrivate, siteMode: defaultSiteMode)
         tab.onMessage = { [weak self] tab, message in
             self?.handle(tab: tab, message: message)
         }
@@ -283,6 +359,10 @@ final class BrowserModel: NSObject, ObservableObject {
                 self.pageStatus = "页面已打开，播放影片后自动检测字幕流"
             }
             self.recordHistory(tab: tab)
+        }
+        tab.onBlockedScheme = { [weak self] tab, scheme in
+            guard let self, tab.id == self.activeTabID else { return }
+            self.pageStatus = "已拦截跳转到 App（\(scheme)://），留在网页版"
         }
         tab.onStateChange = { [weak self] tab in
             guard let self, tab.id == self.activeTabID else { return }
@@ -345,7 +425,7 @@ final class BrowserModel: NSObject, ObservableObject {
     func openAddress() {
         let text = activeTab.addressText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        guard let url = Self.resolveAddress(text) else {
+        guard let url = Self.resolveAddress(text, engine: searchEngine) else {
             pageStatus = "链接格式不对"
             return
         }
@@ -353,28 +433,27 @@ final class BrowserModel: NSObject, ObservableObject {
     }
 
     /// Safari-style address handling: full URL, bare host, or search.
-    static func resolveAddress(_ raw: String) -> URL? {
+    static func looksLikeHost(_ text: String) -> Bool {
+        if text.contains(" ") || text.contains("\t") { return false }
+        let hostPart = text.split(separator: "/").first.map(String.init) ?? text
+        let hostOnly = hostPart.split(separator: ":").first.map(String.init) ?? hostPart
+        return hostOnly == "localhost"
+            || (hostOnly.contains(".")
+                && hostOnly.split(separator: ".").last.map { $0.count >= 2 && $0.allSatisfy { $0.isLetter } } == true)
+    }
+
+    static func resolveAddress(_ raw: String, engine: SearchEngine = .bing) -> URL? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         let lower = text.lowercased()
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
             return URL(string: text) ?? URL(string: text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text)
         }
-        let hasSpace = text.contains(" ") || text.contains("\t")
-        if !hasSpace {
-            // Bare host like example.com/path or localhost:8080
-            let hostPart = text.split(separator: "/").first.map(String.init) ?? text
-            let hostOnly = hostPart.split(separator: ":").first.map(String.init) ?? hostPart
-            let looksLikeHost = hostOnly == "localhost"
-                || (hostOnly.contains(".")
-                    && hostOnly.split(separator: ".").last.map { $0.count >= 2 && $0.allSatisfy { $0.isLetter } } == true)
-            if looksLikeHost {
-                return URL(string: "https://" + text)
-            }
+        if looksLikeHost(text) {
+            return URL(string: "https://" + text)
         }
-        // Anything else is a web search, like Safari.
-        let query = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
-        return URL(string: "https://duckduckgo.com/?q=\(query)")
+        // Anything else is a web search with the chosen engine.
+        return engine.searchURL(query: text)
     }
 
     func open(url: URL) {
@@ -383,6 +462,76 @@ final class BrowserModel: NSObject, ObservableObject {
         videoState = VideoState()
         pageStatus = "正在打开…"
         activeTab.load(url)
+    }
+
+    /// Switch active tab mobile/desktop; also becomes the default
+    /// for new tabs (persisted), like Safari remembering the choice.
+    func setSiteMode(_ mode: SiteMode) {
+        defaultSiteMode = mode
+        activeTab.setSiteMode(mode)
+        pageStatus = mode == .desktop ? "已切换电脑版网站" : "已切换手机版网站"
+        objectWillChange.send()
+    }
+
+    /// Address-bar autocomplete: direct/search first, then matching
+    /// bookmarks + history. Empty query (or first opening the field)
+    /// shows recent history + bookmarks. Private tabs: no history.
+    func suggestions(for rawQuery: String, initial: Bool = false) -> [AddressSuggestion] {
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        var result: [AddressSuggestion] = []
+        var seen = Set<String>()
+        func append(_ item: AddressSuggestion) {
+            guard seen.insert(item.url.absoluteString).inserted else { return }
+            result.append(item)
+        }
+        if initial || query.isEmpty {
+            if !isPrivate {
+                for item in history.prefix(5) {
+                    if let url = item.url {
+                        append(AddressSuggestion(kind: .history, title: item.title,
+                                                 subtitle: item.host, url: url))
+                    }
+                }
+            }
+            for item in bookmarks.prefix(5) {
+                if let url = item.url {
+                    append(AddressSuggestion(kind: .bookmark, title: item.title,
+                                             subtitle: item.host, url: url))
+                }
+            }
+            return Array(result.prefix(8))
+        }
+        let lower = query.lowercased()
+        let isURL = lower.hasPrefix("http://") || lower.hasPrefix("https://")
+        if isURL || Self.looksLikeHost(query) {
+            if let url = Self.resolveAddress(query, engine: searchEngine) {
+                append(AddressSuggestion(kind: .direct, title: query,
+                                         subtitle: "打开网址", url: url))
+            }
+        }
+        if let url = searchEngine.searchURL(query: query) {
+            append(AddressSuggestion(kind: .search, title: query,
+                                     subtitle: "\(searchEngine.label)搜索", url: url))
+        }
+        for item in bookmarks where item.title.lowercased().contains(lower)
+            || item.host.lowercased().contains(lower)
+            || item.urlString.lowercased().contains(lower) {
+            if let url = item.url {
+                append(AddressSuggestion(kind: .bookmark, title: item.title,
+                                         subtitle: item.host, url: url))
+            }
+        }
+        if !isPrivate {
+            for item in history where item.title.lowercased().contains(lower)
+                || item.host.lowercased().contains(lower)
+                || item.urlString.lowercased().contains(lower) {
+                if let url = item.url {
+                    append(AddressSuggestion(kind: .history, title: item.title,
+                                             subtitle: item.host, url: url))
+                }
+            }
+        }
+        return Array(result.prefix(8))
     }
 
     func goBack() { activeTab.webView.goBack() }

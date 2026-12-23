@@ -138,13 +138,29 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("浏览器") {
+                    Picker("搜索引擎", selection: $model.searchEngine) {
+                        ForEach(SearchEngine.allCases) { engine in
+                            Text(engine.label).tag(engine)
+                        }
+                    }
+                    Picker("新标签默认网站版本", selection: $model.defaultSiteMode) {
+                        ForEach(SiteMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    Text("地址栏输入文字会用所选搜索引擎搜索；输入网址直接打开。当前页面手机版/电脑版切换在地址栏左侧 AA 菜单里，切换后会重新载入。网站自动跳转到 App 会被拦截，留在网页版。")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("状态") {
                     Text(model.pageStatus).font(.body)
                     Text(model.engine.status).font(.body)
                     Text(translator.statusNote).font(.body)
                 }
             }
-            .navigationTitle("Curtain 字幕")
+            .navigationTitle("Curtain 设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
