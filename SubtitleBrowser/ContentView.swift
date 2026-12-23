@@ -3,13 +3,17 @@ import SwiftUI
 import Translation
 #endif
 
-/// Curtain — iOS 26 Liquid Glass, Safari-style browser chrome:
-/// full-bleed web content with floating glass controls at the bottom
-/// (back/forward capsule, address capsule, circular share/captions
-/// buttons inside a GlassEffectContainer so they blend/morph like
-/// system Liquid Glass), 44pt+ touch targets, automatic dark mode.
-/// Subtitle text keeps its user-adjustable solid background for
-/// readability instead of glass. No corner badges. Requires iOS 26.
+/// Curtain — Apple HIG Liquid Glass (Materials + Applying Liquid
+/// Glass to custom views): glass is ONLY the navigation/control
+/// layer floating above content, used sparingly. The bottom
+/// Safari-style chrome (back/forward capsule, address capsule,
+/// circular share/captions buttons in a GlassEffectContainer) uses
+/// the regular variant with .interactive() for legibility; clear
+/// glass is not used. Content — web page, start page, subtitle
+/// overlay — uses standard materials / system colors / the user's
+/// adjustable solid subtitle background, never glass. Concentric
+/// capsule/circle shapes, 44pt+ targets, Dynamic Type text styles,
+/// automatic dark mode. No corner badges. Requires iOS 26.
 struct ContentView: View {
     @EnvironmentObject var model: BrowserModel
     @EnvironmentObject var translator: TranslationService
@@ -75,22 +79,23 @@ struct ContentView: View {
     // MARK: - Start page (Safari start-page feel)
 
     private var startPage: some View {
+        // Content layer: standard material / system colors only.
+        // Per HIG, Liquid Glass does not belong in the content layer,
+        // so the start page has no glass icon or glass card.
         ZStack {
-            LinearGradient(colors: [Color.accentColor.opacity(0.18),
-                                    Color(.systemBackground),
-                                    Color.accentColor.opacity(0.08)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            Color(.systemBackground)
                 .ignoresSafeArea()
             VStack(spacing: 16) {
                 Spacer()
                 Image(systemName: "captions.bubble.fill")
-                    .font(.system(size: 44))
+                    .font(.largeTitle)
                     .foregroundStyle(.tint)
                     .frame(width: 96, height: 96)
-                    .glassEffect(.regular, in: Circle())
+                    .background(Color(.secondarySystemBackground), in: Circle())
                     .accessibilityHidden(true)
                 Text("Curtain")
                     .font(.largeTitle.bold())
+                    .foregroundStyle(.primary)
                 Text("打开影片，字幕自动跟上")
                     .font(.title3)
                     .foregroundStyle(.secondary)
@@ -100,7 +105,8 @@ struct ContentView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
                     .padding(.vertical, 16)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    .background(.regularMaterial,
+                                in: RoundedRectangle(cornerRadius: 24, style: .continuous))
                     .padding(.horizontal, 28)
                 Spacer()
                 Spacer()
@@ -138,7 +144,7 @@ struct ContentView: View {
                     if let url = model.currentURL {
                         ShareLink(item: url) {
                             Image(systemName: "square.and.arrow.up")
-                                .font(.system(size: 17, weight: .medium))
+                                .font(.body.weight(.medium))
                                 .frame(width: 52, height: 52)
                                 .contentShape(Circle())
                         }
@@ -163,7 +169,7 @@ struct ContentView: View {
                                     action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 17, weight: .medium))
+                .font(.body.weight(.medium))
                 .frame(width: 52, height: 52)
                 .contentShape(Circle())
         }
@@ -178,7 +184,7 @@ struct ContentView: View {
                               action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 17, weight: .medium))
+                .font(.body.weight(.medium))
                 .frame(width: 44, height: 52)
                 .contentShape(Rectangle())
         }
@@ -210,7 +216,7 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
-                            .frame(width: 32, height: 52)
+                            .frame(width: 44, height: 52)
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel("清除")
@@ -241,8 +247,8 @@ struct ContentView: View {
                     model.reload()
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 15, weight: .medium))
-                        .frame(width: 36, height: 52)
+                        .font(.subheadline.weight(.medium))
+                        .frame(width: 44, height: 52)
                         .contentShape(Rectangle())
                 }
                 .disabled(model.currentURL == nil)

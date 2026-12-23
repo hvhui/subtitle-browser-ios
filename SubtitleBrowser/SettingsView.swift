@@ -1,9 +1,13 @@
 import SwiftUI
 
-/// Subtitle settings sheet. iOS 26 Liquid Glass: the sheet itself,
-/// stepper buttons (.glass) and the Done button (.glassProminent)
-/// use system glass; the subtitle preview keeps the user's solid
-/// adjustable-opacity background for readability.
+/// Subtitle settings sheet. Per Apple HIG, standard components
+/// (sheet, Form, sliders, segmented pickers, toolbar) adopt Liquid
+/// Glass automatically where appropriate; only the custom stepper
+/// control buttons use .glass and the primary Done action uses
+/// .glassProminent. Content (form rows, subtitle preview) stays on
+/// standard materials/system colors, and the preview keeps the
+/// user's solid adjustable-opacity background — no glass, no clear
+/// variant — for legibility.
 struct SettingsView: View {
     @EnvironmentObject var model: BrowserModel
     @EnvironmentObject var translator: TranslationService
@@ -29,6 +33,7 @@ struct SettingsView: View {
                             .buttonStyle(.glass)
                     }
                     Text("\(Int(fontSize))px")
+                        .font(.body.monospacedDigit())
                         .foregroundStyle(.secondary)
                     preview
                 }
@@ -44,6 +49,7 @@ struct SettingsView: View {
                             .buttonStyle(.glass)
                     }
                     Text("\(Int(backgroundOpacity * 100))%")
+                        .font(.body.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
 
@@ -74,13 +80,14 @@ struct SettingsView: View {
                             .buttonStyle(.glass)
                     }
                     Text(delay == 0 ? "不偏移" : String(format: "%+.2f 秒", delay))
+                        .font(.body.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
 
                 Section("状态") {
-                    Text(model.pageStatus)
-                    Text(model.engine.status)
-                    Text(translator.statusNote)
+                    Text(model.pageStatus).font(.body)
+                    Text(model.engine.status).font(.body)
+                    Text(translator.statusNote).font(.body)
                 }
             }
             .navigationTitle("Curtain 字幕")
@@ -96,7 +103,7 @@ struct SettingsView: View {
 
     private var preview: some View {
         ZStack {
-            Color.gray.opacity(0.35)
+            Color(.secondarySystemBackground)
             VStack(spacing: 2) {
                 if modeRaw != SubtitleMode.chineseOnly.rawValue {
                     Text("字幕のプレビュー")
