@@ -25,7 +25,10 @@ struct ContentView: View {
     @State private var showTabs = false
     @State private var showLibrary = false
     @State private var isEditingAddress = false
-    @State private var showInitialSuggestions = false
+    /// Separate editing buffer: tapping the pill starts EMPTY so a
+    /// pasted URL replaces (never appends to the current URL and
+    /// turns into a search). Suggestions appear only after typing.
+    @State private var editingText = ""
     @FocusState private var addressFocused: Bool
 
     private var mode: SubtitleMode {
@@ -56,11 +59,17 @@ struct ContentView: View {
                 errorPage(error)
             }
 
-            subtitleOverlay
-                .padding(.horizontal, 16)
-                .padding(.bottom, 168)
-
-            bottomChrome
+            // Subtitle text itself lives in the page DOM overlay
+            // (visible in in-page fullscreen too); native layer
+            // only shows the detection status pill.
+            VStack {
+                Spacer()
+                if model.videoState.hasVideo && !isEditingAddress {
+                    statusPill
+                        .padding(.bottom, 12)
+                }
+                bottomChrome
+            }
         }
         .preferredColorScheme(model.isPrivate ? .dark : nil)
         .sheet(isPresented: $showSettings) {
@@ -91,9 +100,34 @@ struct ContentView: View {
         .onChange(of: engineRaw) { _ in
             applyEngine()
         }
+        .sheet(isPresented: $model.showQuickSettings) {
+            QuickSubtitleSettingsView(fontSize: $fontSize,
+                                      backgroundOpacity: $backgroundOpacity,
+                                      modeRaw: $modeRaw,
+                                      delay: $delay,
+                                      engineRaw: $engineRaw)
+                .environmentObject(model)
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
+        }
+        .onChange(of: model.videoState) { _ in pushSubtitle() }
+        .onChange(of: fontSize) { _ in pushSubtitle() }
+        .onChange(of: backgroundOpacity) { _ in pushSubtitle() }
+        .onChange(of: delay) { _ in pushSubtitle() }
+        .onChange(of: modeRaw) { _ in pushSubtitle() }
         .onAppear {
             model.engine.sourceLanguage = sourceLanguage
             applyEngine()
+            model.onQuickSetting = { key, value in
+                switch key {
+                case "fontSize": fontSize = Double(value) ?? fontSize
+                case "opacity": backgroundOpacity = (Double(value) ?? 55) / 100
+                case "delay": delay = Double(value) ?? delay
+                case "mode": modeRaw = value
+                case "engine": engineRaw = value
+                default: break
+                }
+            }
         }
         .modifier(TranslationTaskModifier(sourceLanguage: sourceLanguage,
                                          translator: translator))
@@ -105,6 +139,56 @@ struct ContentView: View {
         if engine.isWhisper {
             Task { try? await model.engine.whisper.prepare(engine: engine) }
         }
+    }
+
+    private var cueText: String {
+        guard let cue = currentCue else { return "" }
+        switch mode {
+        case .chineseOnly: return cue.chinese.isEmpty ? cue.original : cue.chinese
+        case .japaneseOnly: return cue.original
+        case .bilingual:
+            return [cue.original, cue.chinese].filter { !$0.isEmpty }.joined(separator: "\n")
+        }
+    }
+
+    private func pushSubtitle() {
+        model.pushSubtitleToPage(text: cueText, fontSize: fontSize,
+                                 opacity: backgroundOpacity, delay: delay,
+                                 mode: modeRaw, engine: engineRaw,
+                                 buttonVisible: model.videoState.hasVideo)
+    }
+
+    /// Visible while a video is on screen: detection phase +
+    /// specific failure reason. Tap = quick subtitle settings.
+    private var statusPill: some View {
+        Button { model.showQuickSettings = true } label: {
+            HStack(spacing: 6) {
+                Image(systemName: model.engine.cues.isEmpty
+                      ? "captions.bubble" : "captions.bubble.fill")
+                Text(statusPillText)
+                    .font(.caption)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .frame(maxWidth: 340, minHeight: 44)
+            .background(Color(.systemBackground).opacity(0.92),
+                        in: Capsule())
+            .shadow(color: .black.opacity(0.18), radius: 8, y: 2)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("字幕状态，点按打开字幕调整")
+    }
+
+    private var statusPillText: String {
+        let engine = model.engine
+        if engine.recognitionEngine.isWhisper,
+           engine.whisper.downloadProgress != nil {
+            let pct = Int((engine.whisper.downloadProgress ?? 0) * 100)
+            return "Whisper 模型下载中 \(pct)%（先用苹果识别）· 点按调整"
+        }
+        return "\(engine.phase)：\(engine.status) · 点按调整"
     }
 
     // MARK: - Start page (favorites + private note)
@@ -162,31 +246,6 @@ struct ContentView: View {
                         .padding(.horizontal, 24)
                     }
 
-                    if !model.isPrivate && !model.history.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("最近浏览")
-                                .font(.headline)
-                            ForEach(model.history.prefix(5)) { item in
-                                Button {
-                                    if let url = item.url { model.open(url: url) }
-                                } label: {
-                                    HStack {
-                                        Image(systemName: "clock")
-                                            .foregroundStyle(.secondary)
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(item.title).font(.body).lineLimit(1)
-                                            Text(item.host).font(.caption).foregroundStyle(.secondary)
-                                        }
-                                        Spacer()
-                                    }
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 24)
-                    }
                     Spacer(minLength: 180)
                 }
                 .frame(maxWidth: .infinity)
@@ -239,6 +298,7 @@ struct ContentView: View {
                     }
                     addressPill
                         .glassEffect(.regular.interactive(), in: Capsule())
+                    if !isEditingAddress {
                     HStack(spacing: 10) {
                         HStack(spacing: 0) {
                             chromeButton("chevron.left", label: "后退", enabled: model.canGoBack) {
@@ -272,10 +332,20 @@ struct ContentView: View {
                         }
                         tabsButton
                     }
+                    }
                 }
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
+            .background {
+                if isEditingAddress {
+                    // Opaque sheet behind suggestions+address so the
+                    // start page cannot bleed through the chrome.
+                    Color(.systemBackground)
+                        .ignoresSafeArea(edges: .bottom)
+                        .shadow(color: .black.opacity(0.15), radius: 12, y: -2)
+                }
+            }
         }
     }
 
@@ -333,8 +403,7 @@ struct ContentView: View {
     }
 
     private var addressBinding: Binding<String> {
-        Binding(get: { model.activeTab.addressText },
-                set: { model.activeTab.addressText = $0 })
+        $editingText
     }
 
     /// Safari AA menu: mobile/desktop site + search engine choice.
@@ -355,10 +424,14 @@ struct ContentView: View {
                 }
             }
         } label: {
-            Text("AA")
-                .font(.subheadline.weight(.semibold))
-                .frame(width: 44, height: 52)
-                .contentShape(Rectangle())
+            // Safari AA: small A + larger A, gray, baseline-aligned.
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                Text("A").font(.system(size: 11))
+                Text("A").font(.system(size: 17))
+            }
+            .foregroundStyle(.secondary)
+            .frame(width: 44, height: 52)
+            .contentShape(Rectangle())
         }
         .accessibilityLabel("页面菜单，手机版或电脑版、搜索引擎")
     }
@@ -366,8 +439,9 @@ struct ContentView: View {
     /// Autocomplete above the chrome while editing: direct/search,
     /// matching bookmarks + history; on first opening, recents.
     private var suggestionList: some View {
-        let items = model.suggestions(for: model.activeTab.addressText,
-                                      initial: showInitialSuggestions)
+        // Only after typing; empty field shows nothing at all.
+        let items = editingText.trimmingCharacters(in: .whitespaces).isEmpty
+            ? [] : model.suggestions(for: editingText)
         return Group {
             if !items.isEmpty {
                 VStack(spacing: 0) {
@@ -375,7 +449,6 @@ struct ContentView: View {
                         Button {
                             isEditingAddress = false
                             addressFocused = false
-                            showInitialSuggestions = false
                             model.open(url: item.url)
                         } label: {
                             HStack(spacing: 12) {
@@ -401,8 +474,10 @@ struct ContentView: View {
                         }
                     }
                 }
-                .background(.regularMaterial,
+                // Fully opaque: no start-page/chrome bleed-through.
+                .background(Color(.systemBackground),
                             in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .shadow(color: .black.opacity(0.22), radius: 16, y: 4)
             }
         }
     }
@@ -421,13 +496,12 @@ struct ContentView: View {
                         .focused($addressFocused)
                         .onSubmit {
                             isEditingAddress = false
-                            showInitialSuggestions = false
+                            model.activeTab.addressText = editingText
                             model.openAddress()
                         }
-                    if !model.activeTab.addressText.isEmpty {
+                    if !editingText.isEmpty {
                         Button {
-                            model.activeTab.addressText = ""
-                            showInitialSuggestions = true
+                            editingText = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
@@ -442,7 +516,7 @@ struct ContentView: View {
                 // Lock + host truly centered like Safari; AA menu
                 // leading, reload trailing, neither shifts the center.
                 Button {
-                    showInitialSuggestions = true
+                    editingText = ""
                     isEditingAddress = true
                     addressFocused = true
                 } label: {
@@ -502,11 +576,6 @@ struct ContentView: View {
         .onChange(of: addressFocused) { focused in
             if !focused { isEditingAddress = false }
         }
-        .onChange(of: model.activeTab.addressText) { _ in
-            if isEditingAddress && addressFocused {
-                showInitialSuggestions = false
-            }
-        }
     }
 
     private var addressLabel: String {
@@ -548,6 +617,71 @@ struct ContentView: View {
             .background(Color.black.opacity(backgroundOpacity))
             .clipShape(RoundedRectangle(cornerRadius: 6))
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+// MARK: - Quick subtitle settings (status pill tap)
+
+struct QuickSubtitleSettingsView: View {
+    @EnvironmentObject var model: BrowserModel
+    @Environment(\.dismiss) private var dismiss
+    @Binding var fontSize: Double
+    @Binding var backgroundOpacity: Double
+    @Binding var modeRaw: String
+    @Binding var delay: Double
+    @Binding var engineRaw: String
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("状态") {
+                    Text(model.engine.phase).font(.headline)
+                    Text(model.engine.status).font(.body)
+                    Text(model.engine.whisper.modelStatus).font(.body)
+                        .foregroundStyle(.secondary)
+                    if let progress = model.engine.whisper.downloadProgress {
+                        ProgressView(value: progress) {
+                            Text("Whisper 模型下载中 \(Int(progress * 100))%")
+                        }
+                    }
+                }
+                Section("字幕") {
+                    HStack {
+                        Text("字号 \(Int(fontSize))px").frame(width: 96, alignment: .leading)
+                        Slider(value: $fontSize, in: 12...48, step: 1)
+                    }
+                    HStack {
+                        Text("背景 \(Int(backgroundOpacity * 100))%").frame(width: 96, alignment: .leading)
+                        Slider(value: $backgroundOpacity, in: 0...1, step: 0.01)
+                    }
+                    HStack {
+                        Text("延迟 \(String(format: "%+.2f", delay))s").frame(width: 96, alignment: .leading)
+                        Slider(value: $delay, in: -10...10, step: 0.25)
+                    }
+                    Picker("显示", selection: $modeRaw) {
+                        ForEach(SubtitleMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Section("识别引擎") {
+                    Picker("引擎", selection: $engineRaw) {
+                        ForEach(RecognitionEngine.allCases) { engine in
+                            Text(engine.label).tag(engine.rawValue)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("字幕调整")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                        .buttonStyle(.glassProminent)
+                }
+            }
+        }
     }
 }
 

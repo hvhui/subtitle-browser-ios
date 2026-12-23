@@ -10,7 +10,8 @@ struct HLSSegment {
     var end: Double { start + duration }
 }
 
-/// Downloads HLS (.m3u8) segments ahead of playback, extracts audio,
+/// Downloads HLS (.m3u8) segments (or time-slices of a direct
+/// MP4/M4A/MP3 file) ahead of playback, extracts audio,
 /// runs on-device speech recognition, translates, and publishes cues.
 ///
 /// Honest limits:
@@ -24,6 +25,10 @@ final class SubtitleEngine: ObservableObject {
     @Published var cues: [SubtitleCue] = []
     @Published var status: String = "还没检测到视频流"
     @Published var streamURL: URL?
+    /// Short phase for the status pill: 检测视频流中 / 已检测到 /
+    /// 识别中 / 失败原因. `status` keeps the longer explanation.
+    @Published var phase: String = "检测视频流中"
+    @Published var isMSEOnly = false
 
     var translator: TranslationService?
     var sourceLanguage: SourceLanguage = .japanese
@@ -37,27 +42,71 @@ final class SubtitleEngine: ObservableObject {
     private var processed: Set<Int> = []
     private var worker: Task<Void, Never>?
     private var speechAuthorized = false
+    private var directDuration: Double = 0
+    private var failedSegments = 0
+    private var succeededSegments = 0
+
+    var isDirectMedia: Bool {
+        guard let streamURL else { return false }
+        return ["mp4", "m4a", "mp3", "mov"].contains(streamURL.pathExtension.lowercased())
+    }
+    var isDASH: Bool { streamURL?.pathExtension.lowercased() == "mpd" }
 
     // MARK: - Public
 
+    /// Priority: HLS > direct media > DASH. A later .m3u8 replaces
+    /// a direct/DASH candidate; junk candidates never replace HLS.
     func setStream(_ url: URL) {
-        guard streamURL != url else { return }
+        if streamURL == url { return }
+        let ext = url.pathExtension.lowercased()
+        if let current = streamURL {
+            let curExt = current.pathExtension.lowercased()
+            if curExt == "m3u8" && ext != "m3u8" { return }
+            if ["mp4", "m4a", "mp3", "mov"].contains(curExt) && ext == "mpd" { return }
+            if ext == "m4s" { return } // lone segment, not playable alone
+        } else if ext == "m4s" {
+            phase = "检测视频流中"
+            status = "只检测到 DASH 分片（.m4s），还在找完整流地址…"
+            return
+        }
         streamURL = url
+        isMSEOnly = false
         segments = []
         processed = []
         cues = []
-        status = "检测到视频流，正在读取分片列表…"
+        failedSegments = 0
+        succeededSegments = 0
+        phase = "已检测到视频流"
+        status = isDASH
+            ? "检测到 DASH 流（.mpd），尝试解析分片…"
+            : "检测到视频流（.\(ext)），正在准备识别…"
+        if recognitionEngine.isWhisper {
+            let engine = recognitionEngine
+            Task { [weak self] in
+                do { try await self?.whisper.prepare(engine: engine) }
+                catch { self?.status = "Whisper 模型没准备好，先用苹果识别：\(error.localizedDescription)" }
+            }
+        }
         startWorker()
+    }
+
+    func noteMSEOnly() {
+        guard streamURL == nil else { return }
+        isMSEOnly = true
+        phase = "检测视频流中"
+        status = "播放器用 MSE/blob 喂视频，还没找到可下载的流地址（DRM 站可能没有）"
     }
 
     func reset() {
         worker?.cancel()
         worker = nil
         streamURL = nil
+        isMSEOnly = false
         segments = []
         processed = []
         cues = []
-        status = "还没检测到视频流"
+        phase = "检测视频流中"
+        status = "还没检测到视频流，播放视频后自动检测"
     }
 
     func cue(at time: Double) -> SubtitleCue? {
@@ -82,12 +131,16 @@ final class SubtitleEngine: ObservableObject {
             while !Task.isCancelled {
                 do {
                     if self.segments.isEmpty {
-                        try await self.loadPlaylist()
+                        if self.isDirectMedia {
+                            try await self.prepareDirectMedia()
+                        } else {
+                            try await self.loadPlaylist()
+                        }
                     }
                     guard let next = self.nextSegment() else {
                         // Live playlist may grow; refresh occasionally.
                         try? await Task.sleep(nanoseconds: 5_000_000_000)
-                        if self.segments.count > 0 {
+                        if self.segments.count > 0 && !self.isDirectMedia {
                             try? await self.loadPlaylist(appendOnly: true)
                         }
                         continue
@@ -101,6 +154,7 @@ final class SubtitleEngine: ObservableObject {
                     self.processed.insert(next.index)
                     await self.process(segment: next)
                 } catch {
+                    self.phase = "读取视频流失败"
                     self.status = "读取视频流失败：\(error.localizedDescription)"
                     try? await Task.sleep(nanoseconds: 5_000_000_000)
                 }
@@ -117,7 +171,7 @@ final class SubtitleEngine: ObservableObject {
 
     private func fetchText(_ url: URL) async throws -> String {
         var request = URLRequest(url: url)
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
                          forHTTPHeaderField: "User-Agent")
         if let page = pageURLProvider() {
             request.setValue(page.absoluteString, forHTTPHeaderField: "Referer")
@@ -134,6 +188,15 @@ final class SubtitleEngine: ObservableObject {
         guard let streamURL else { return }
         var playlistURL = streamURL
         var text = try await fetchText(playlistURL)
+
+        if isDASH {
+            segments = parseDASHManifest(text, base: playlistURL)
+            phase = segments.isEmpty ? "没读到分片" : "识别中"
+            status = segments.isEmpty
+                ? "DASH 清单解析不出可用分片（模板/加密流暂不支持），等 HLS 地址…"
+                : "已读取 \(segments.count) 个 DASH 分片，正在识别…"
+            return
+        }
 
         // Master playlist: pick the lowest-bandwidth variant to save data/time.
         if text.contains("#EXT-X-STREAM-INF") {
@@ -153,8 +216,12 @@ final class SubtitleEngine: ObservableObject {
             segments = parsed
         }
         if segments.isEmpty {
-            status = "分片列表里没有可用分片（可能不是 HLS 或被拦截）"
+            phase = "没读到分片"
+            status = isDASH
+                ? "DASH 清单解析不出可用分片（模板/加密流暂不支持），等 HLS 地址…"
+                : "分片列表里没有可用分片（可能不是 HLS 或被拦截）"
         } else {
+            phase = "识别中"
             status = "已读取 \(segments.count) 个分片，正在识别…"
         }
     }
@@ -207,10 +274,74 @@ final class SubtitleEngine: ObservableObject {
         return result
     }
 
+    // MARK: - Direct media (MP4/M4A/MP3) + DASH
+
+    /// Direct file: probe duration via AVAsset (range requests, no
+    /// full download), then slice into 15s recognition windows.
+    private func prepareDirectMedia() async throws {
+        guard let streamURL else { return }
+        let asset = AVURLAsset(url: streamURL, options: [
+            "AVURLAssetHTTPHeaderFieldsKey": requestHeaders()
+        ])
+        let duration = try await asset.load(.duration)
+        let seconds = CMTimeGetSeconds(duration)
+        guard seconds.isFinite, seconds > 0 else {
+            phase = "读取视频流失败"
+            status = "直链文件读不到时长（可能需要登录/token 或不支持范围请求）"
+            throw NSError(domain: "DirectMedia", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: status])
+        }
+        directDuration = seconds
+        let window = 15.0
+        segments = stride(from: 0.0, to: seconds, by: window).enumerated().map { i, start in
+            HLSSegment(index: i, url: streamURL, start: start,
+                       duration: min(window, seconds - start))
+        }
+        phase = "识别中"
+        status = "直链视频共 \(Int(seconds)) 秒，正在按段识别…"
+    }
+
+    private func requestHeaders() -> [String: String] {
+        var headers = ["User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"]
+        if let page = pageURLProvider() { headers["Referer"] = page.absoluteString }
+        return headers
+    }
+
+    /// Minimal DASH: explicit SegmentList/SegmentURL or BaseURL .m4s
+    /// lists only. SegmentTemplate ($Number$) and DRM are not handled.
+    private func parseDASHManifest(_ text: String, base: URL) -> [HLSSegment] {
+        var urls: [URL] = []
+        let pattern = #"(?:media|sourceURL|href)="([^"]+\.(?:m4s|mp4|m4a)[^"]*)""#
+        if let regex = try? NSRegularExpression(pattern: pattern) {
+            let range = NSRange(text.startIndex..., in: text)
+            for match in regex.matches(in: text, range: range) {
+                if let r = Range(match.range(at: 1), in: text),
+                   let url = URL(string: String(text[r]), relativeTo: base)?.absoluteURL,
+                   !urls.contains(url) {
+                    urls.append(url)
+                }
+            }
+        }
+        return urls.enumerated().map { i, url in
+            HLSSegment(index: i, url: url, start: Double(i) * 6, duration: 6)
+        }
+    }
+
     // MARK: - Segment processing
 
     private func process(segment: HLSSegment) async {
         do {
+            if isDirectMedia {
+                guard let audioURL = await exportDirectSlice(segment: segment) else {
+                    failedSegments += 1
+                    phase = "识别失败"
+                    status = "直链第 \(Int(segment.start)) 秒音频提取失败（服务器可能不支持范围请求）"
+                    return
+                }
+                defer { try? FileManager.default.removeItem(at: audioURL) }
+                await recognizeAndPublish(segment: segment, audioURL: audioURL)
+                return
+            }
             let fileURL = try await download(segment: segment)
             defer { try? FileManager.default.removeItem(at: fileURL) }
 
@@ -221,28 +352,61 @@ final class SubtitleEngine: ObservableObject {
                 }
             }
 
-            guard let text = await recognize(url: audioURL),
-                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return
-            }
-            let chinese = await translator?.translate(text) ?? ""
-            let cue = SubtitleCue(start: segment.start, end: segment.end,
-                                  original: text, chinese: chinese)
-            cues.append(cue)
-            cues.sort { $0.start < $1.start }
-            // Keep memory bounded on long videos.
-            if cues.count > 300 {
-                cues.removeFirst(cues.count - 300)
-            }
-            status = "字幕识别中（已出 \(cues.count) 条）"
+            await recognizeAndPublish(segment: segment, audioURL: audioURL)
         } catch {
+            failedSegments += 1
+            phase = succeededSegments > 0 ? "识别中" : "识别失败"
             status = "分片处理失败，跳过一段：\(error.localizedDescription)"
         }
     }
 
+    private func recognizeAndPublish(segment: HLSSegment, audioURL: URL) async {
+        guard let text = await recognize(url: audioURL),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            failedSegments += 1
+            if succeededSegments == 0 {
+                phase = "识别中"
+                status = "已检测到流，正在识别（前几段可能没人声或识别为空）…"
+            }
+            return
+        }
+        let chinese = await translator?.translate(text) ?? ""
+        cues.append(SubtitleCue(start: segment.start, end: segment.end,
+                                original: text, chinese: chinese))
+        cues.sort { $0.start < $1.start }
+        if cues.count > 300 { cues.removeFirst(cues.count - 300) }
+        succeededSegments += 1
+        phase = "识别中"
+        status = "字幕识别中（已出 \(cues.count) 条）"
+    }
+
+    /// Export one time window of a remote direct-media file to m4a.
+    private func exportDirectSlice(segment: HLSSegment) async -> URL? {
+        let asset = AVURLAsset(url: segment.url, options: [
+            "AVURLAssetHTTPHeaderFieldsKey": requestHeaders()
+        ])
+        guard let session = AVAssetExportSession(asset: asset,
+                                                 presetName: AVAssetExportPresetAppleM4A) else {
+            return nil
+        }
+        let output = FileManager.default.temporaryDirectory
+            .appendingPathComponent("direct-\(UUID().uuidString).m4a")
+        session.outputURL = output
+        session.outputFileType = .m4a
+        session.timeRange = CMTimeRange(
+            start: CMTime(seconds: segment.start, preferredTimescale: 600),
+            duration: CMTime(seconds: segment.duration, preferredTimescale: 600))
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            session.exportAsynchronously { continuation.resume() }
+        }
+        if session.status == .completed { return output }
+        try? FileManager.default.removeItem(at: output)
+        return nil
+    }
+
     private func download(segment: HLSSegment) async throws -> URL {
         var request = URLRequest(url: segment.url)
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
                          forHTTPHeaderField: "User-Agent")
         if let page = pageURLProvider() {
             request.setValue(page.absoluteString, forHTTPHeaderField: "Referer")
@@ -293,7 +457,8 @@ final class SubtitleEngine: ObservableObject {
         }
         speechAuthorized = (status == .authorized)
         if !speechAuthorized {
-            self.status = "语音识别权限未允许，请在系统设置里打开"
+            self.phase = "识别失败"
+            self.status = "语音识别权限未允许，请在系统设置里打开（Whisper 仍可工作）"
         }
     }
 

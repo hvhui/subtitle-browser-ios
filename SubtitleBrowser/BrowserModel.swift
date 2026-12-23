@@ -291,6 +291,9 @@ final class BrowserModel: NSObject, ObservableObject {
     @Published var history: [HistoryItem] = []
     @Published var videoState = VideoState()
     @Published var pageStatus: String = "粘贴影片链接，或输入网址/搜索"
+    @Published var showQuickSettings = false
+    /// Wired by ContentView (owns the AppStorage subtitle settings).
+    var onQuickSetting: ((String, String) -> Void)?
 
     let engine = SubtitleEngine()
     weak var translator: TranslationService? {
@@ -432,27 +435,88 @@ final class BrowserModel: NSObject, ObservableObject {
         open(url: url)
     }
 
-    /// Safari-style address handling: full URL, bare host, or search.
+    /// Safari-style address handling. A pasted URL must NEVER go
+    /// to search. Examples (all open directly):
+    ///   https://missav01.com/dm3/en/homa-077  -> as-is
+    ///   看这个 https://example.com/a?b=1。     -> extracted, 。stripped
+    ///   www.bilibili.com/video/BV1xx/         -> https://www.…
+    ///   bilibili.com:443/video                -> https://bilibili.com:443/video
+    ///   example.com/%E4%B8%AD%E6%96%87        -> percent-encoding kept
+    ///   example.com/中文 路径                  -> encoded, opened
+    ///   localhost:8080/x                      -> https://localhost:8080/x
+    /// Only plain words (spaces, or no dot-TLD) become a search:
+    ///   epic 游戏商城 / bilibili / 怎么下载     -> search engine
     static func looksLikeHost(_ text: String) -> Bool {
-        if text.contains(" ") || text.contains("\t") { return false }
-        let hostPart = text.split(separator: "/").first.map(String.init) ?? text
+        extractURL(from: text) != nil
+    }
+
+    static func extractURL(from raw: String) -> URL? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        // 1) Full http(s) URL anywhere in pasted text wins.
+        if let range = text.range(of: #"https?://[^\s<>"']+"#,
+                                  options: [.regularExpression, .caseInsensitive]) {
+            text = String(text[range])
+        } else if text.contains(" ") || text.contains("\t") || text.contains("\n") {
+            // 2) Multi-word paste: look for a bare domain token.
+            let tokens = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard let token = tokens.first(where: { isBareDomain($0) }) else { return nil }
+            text = token
+        } else if !isBareDomain(text) {
+            return nil
+        }
+        // Strip trailing sentence punctuation (ASCII + CJK), but
+        // keep a closing paren that balances an opening one.
+        let trailing: Set<Character> = [".", ",", ";", ":", "!", "?",
+                                        "。", "，", "；", "：", "！", "？",
+                                        "、", "…", "\"", "'", "”", "’"]
+        while let last = text.last, trailing.contains(last) { text.removeLast() }
+        while text.hasSuffix(")") && !text.contains("(") { text.removeLast() }
+        while text.hasSuffix("）") && !text.contains("（") { text.removeLast() }
+        guard !text.isEmpty else { return nil }
+        if !text.lowercased().hasPrefix("http://") && !text.lowercased().hasPrefix("https://") {
+            text = "https://" + text
+        }
+        if let url = URL(string: text), url.host != nil { return url }
+        // Non-ASCII path/query etc: percent-encode unsafe chars only,
+        // preserving existing %XX and URL structure characters.
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.insert(charactersIn: "%:@/[]")
+        if let encoded = text.addingPercentEncoding(withAllowedCharacters: allowed),
+           let url = URL(string: encoded), url.host != nil {
+            return url
+        }
+        return nil
+    }
+
+    private static func isBareDomain(_ token: String) -> Bool {
+        var hostPart = token.split(separator: "/").first.map(String.init) ?? token
+        hostPart = hostPart.split(separator: "?").first.map(String.init) ?? hostPart
+        hostPart = hostPart.split(separator: "#").first.map(String.init) ?? hostPart
+        if let at = hostPart.lastIndex(of: "@") {
+            hostPart = String(hostPart[hostPart.index(after: at)...])
+        }
         let hostOnly = hostPart.split(separator: ":").first.map(String.init) ?? hostPart
-        return hostOnly == "localhost"
-            || (hostOnly.contains(".")
-                && hostOnly.split(separator: ".").last.map { $0.count >= 2 && $0.allSatisfy { $0.isLetter } } == true)
+        if hostOnly == "localhost" { return true }
+        // IPv4
+        let octets = hostOnly.split(separator: ".")
+        if octets.count == 4 && octets.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) {
+            return true
+        }
+        guard hostOnly.contains("."),
+              let tld = hostOnly.split(separator: ".").last,
+              tld.count >= 2,
+              tld.allSatisfy({ $0.isLetter }) else { return false }
+        // Host labels: letters/digits/hyphen/underscore, no leading dot.
+        return !hostOnly.hasPrefix(".") && hostOnly.allSatisfy {
+            $0.isLetter || $0.isNumber || $0 == "-" || $0 == "." || $0 == "_"
+        }
     }
 
     static func resolveAddress(_ raw: String, engine: SearchEngine = .bing) -> URL? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
-        let lower = text.lowercased()
-        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-            return URL(string: text) ?? URL(string: text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text)
-        }
-        if looksLikeHost(text) {
-            return URL(string: "https://" + text)
-        }
-        // Anything else is a web search with the chosen engine.
+        if let url = extractURL(from: text) { return url }
         return engine.searchURL(query: text)
     }
 
@@ -473,46 +537,26 @@ final class BrowserModel: NSObject, ObservableObject {
         objectWillChange.send()
     }
 
-    /// Address-bar autocomplete: direct/search first, then matching
-    /// bookmarks + history. Empty query (or first opening the field)
-    /// shows recent history + bookmarks. Private tabs: no history.
-    func suggestions(for rawQuery: String, initial: Bool = false) -> [AddressSuggestion] {
+    /// Address-bar autocomplete. ONLY after the user types:
+    /// empty field shows nothing (no recent searches/opens list).
+    func suggestions(for rawQuery: String) -> [AddressSuggestion] {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
         var result: [AddressSuggestion] = []
         var seen = Set<String>()
         func append(_ item: AddressSuggestion) {
             guard seen.insert(item.url.absoluteString).inserted else { return }
             result.append(item)
         }
-        if initial || query.isEmpty {
-            if !isPrivate {
-                for item in history.prefix(5) {
-                    if let url = item.url {
-                        append(AddressSuggestion(kind: .history, title: item.title,
-                                                 subtitle: item.host, url: url))
-                    }
-                }
-            }
-            for item in bookmarks.prefix(5) {
-                if let url = item.url {
-                    append(AddressSuggestion(kind: .bookmark, title: item.title,
-                                             subtitle: item.host, url: url))
-                }
-            }
-            return Array(result.prefix(8))
-        }
-        let lower = query.lowercased()
-        let isURL = lower.hasPrefix("http://") || lower.hasPrefix("https://")
-        if isURL || Self.looksLikeHost(query) {
-            if let url = Self.resolveAddress(query, engine: searchEngine) {
-                append(AddressSuggestion(kind: .direct, title: query,
-                                         subtitle: "打开网址", url: url))
-            }
+        if let url = Self.extractURL(from: query) {
+            append(AddressSuggestion(kind: .direct, title: query,
+                                     subtitle: "直接打开网址", url: url))
         }
         if let url = searchEngine.searchURL(query: query) {
             append(AddressSuggestion(kind: .search, title: query,
                                      subtitle: "\(searchEngine.label)搜索", url: url))
         }
+        let lower = query.lowercased()
         for item in bookmarks where item.title.lowercased().contains(lower)
             || item.host.lowercased().contains(lower)
             || item.urlString.lowercased().contains(lower) {
@@ -599,25 +643,52 @@ final class BrowserModel: NSObject, ObservableObject {
         case "stream":
             guard isActive,
                   let raw = message["url"] as? String,
-                  let url = URL(string: raw),
-                  raw.lowercased().contains(".m3u8") else { return }
+                  let url = URL(string: raw) else { return }
             engine.setStream(url)
+        case "mse":
+            if isActive { engine.noteMSEOnly() }
+        case "blocked":
+            guard isActive else { return }
+            let scheme = message["scheme"] as? String ?? "app"
+            pageStatus = "已拦截跳转到 App（\(scheme)://），留在网页版"
+        case "quickSetting":
+            guard isActive,
+                  let key = message["key"] as? String,
+                  let value = message["value"] as? String else { return }
+            onQuickSetting?(key, value)
         case "video":
             var state = tab.videoState
             if let t = message["currentTime"] as? Double { state.currentTime = t }
             if let d = message["duration"] as? Double, d.isFinite { state.duration = d }
             if let p = message["paused"] as? Bool { state.paused = p }
-            if let s = message["src"] as? String { state.src = s }
+            if let src = message["src"] as? String { state.src = src }
+            if let has = message["hasVideo"] as? Bool { state.hasVideo = has }
             tab.videoState = state
             guard isActive else { return }
             videoState = state
-            if let src = message["src"] as? String,
-               src.lowercased().contains(".m3u8"),
+            if let src = message["src"] as? String, !src.isEmpty,
                let url = URL(string: src) {
                 engine.setStream(url)
             }
         default:
             break
         }
+    }
+
+    // MARK: - Push subtitle into page (fullscreen-safe overlay)
+
+    func pushSubtitleToPage(text: String, fontSize: Double, opacity: Double,
+                            delay: Double, mode: String, engine engineRaw: String,
+                            buttonVisible: Bool) {
+        let escaped = text
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+            .replacingOccurrences(of: "\n", with: "\\n")
+        let js = """
+        window.__curtainSetStyle && window.__curtainSetStyle(\(fontSize), \(opacity), \(delay), '\(mode)', '\(engineRaw)');
+        window.__curtainSetSubtitle && window.__curtainSetSubtitle('\(escaped)');
+        window.__curtainSetButtonVisible && window.__curtainSetButtonVisible(\(buttonVisible ? "true" : "false"));
+        """
+        activeTab.webView.evaluateJavaScript(js, completionHandler: nil)
     }
 }

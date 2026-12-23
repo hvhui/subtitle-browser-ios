@@ -40,6 +40,7 @@ struct VideoState: Equatable {
     var duration: Double = 0
     var paused: Bool = true
     var src: String = ""
+    var hasVideo: Bool = false
 }
 
 /// Selectable recognition engine. Default is the Japanese-specialized
