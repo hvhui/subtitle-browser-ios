@@ -128,3 +128,10 @@ cloudflare-worker/worker.js  Cloudflare Worker 示例（Workers AI Whisper，Bea
 - 最后手段：页面内 `captureStream()+MediaRecorder` 实时录正在播放的音频，captureStream 不可用时试 WebAudio 路由。注意 iOS WKWebView 对 captureStream 的支持不确定，DRM/跨域 taint 时可能录到 0 字节，状态会写明；录音是实时的，只在片段接近当前播放位置时用。
 - 地址栏左侧页面菜单滑杆图标改为 primary 深色（与其它图标一致），不再是淡色。
 - App 图标：`Assets.xcassets/AppIcon.appiconset`（1024 图标 + Contents.json），`project.yml` 已配置 `ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon` 并把 Assets.xcassets 加入 sources，XcodeGen/Codemagic 直接打包。
+
+## 2026-12-23 修复（UI/全屏/声音/卡死）
+- 地址栏去掉多余线条感，编辑时有「取消」；点键盘上方页面/起始页或滚动即收键盘。
+- 底部无整条白背景：地址胶囊与工具按钮各自玻璃浮在页面上，网页内容透到最底部（Safari 式）。
+- 全屏：所有入口（webkitEnterFullscreen/FullScreen、requestFullscreen 变体、容器按钮、原生 fullscreenchange）都转到页内 CSS 全屏容器，视频+字幕框+字幕按钮+调整面板同在容器内，带 safe-area；视频在 iframe 时顶层把 iframe 撑满、字幕浮在其上。原生全屏不再绕过字幕。
+- 声音：彻底禁用 WebAudio（createMediaElementSource 会偷走/静音播放声音）；页面内录音只用 captureStream 且必须有音轨，不动播放输出。
+- 识别不卡死：Whisper 模型未就绪时不阻塞片段，先用苹果识别并显示下载进度；Whisper 25s/云端 20s/苹果 20s/翻译 8s 超时，超时或失败立即退回苹果/原文；每阶段更新状态，状态条单行紧凑并显示停留秒数。录音文件按实际容器（webm/mp4）命名，能转 m4a 则转。
