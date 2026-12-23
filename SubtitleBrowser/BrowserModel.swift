@@ -147,7 +147,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
             ? Self.desktopUserAgent : Self.mobileUserAgent
     }
 
-    /// Safari AA-menu behaviour: switch UA + content mode, then reload
+    /// Page-menu behaviour: switch UA + content mode, then reload
     /// so the site serves the other layout. No-op reload on start page.
     func setSiteMode(_ mode: SiteMode) {
         guard mode != siteMode else { return }
@@ -342,6 +342,28 @@ final class BrowserModel: NSObject, ObservableObject {
         }
         engine.pageURLProvider = { [weak self] in
             self?.activeTab.currentURL
+        }
+        // Stream downloads must look like the page's own requests:
+        // same UA as the tab's mobile/desktop mode, plus the tab's
+        // cookies (private tabs use their non-persistent store).
+        engine.userAgentProvider = { [weak self] in
+            guard let self else { return BrowserTab.mobileUserAgent }
+            return self.activeTab.siteMode == .desktop
+                ? BrowserTab.desktopUserAgent : BrowserTab.mobileUserAgent
+        }
+        engine.cookieProvider = { [weak self] url in
+            guard let self else { return [] }
+            let store = self.activeTab.webView.configuration
+                .websiteDataStore.httpCookieStore
+            let cookies = await withCheckedContinuation { cont in
+                store.getAllCookies { cont.resume(returning: $0) }
+            }
+            guard let host = url.host?.lowercased() else { return [] }
+            return cookies.filter { cookie in
+                let domain = cookie.domain.lowercased()
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                return host == domain || host.hasSuffix("." + domain)
+            }
         }
         engine.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }

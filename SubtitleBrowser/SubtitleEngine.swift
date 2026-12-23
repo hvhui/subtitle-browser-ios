@@ -37,6 +37,12 @@ final class SubtitleEngine: ObservableObject {
     /// Provided by BrowserModel: current video time in seconds.
     var currentTimeProvider: () -> Double = { 0 }
     var pageURLProvider: () -> URL? = { nil }
+    /// UA matching the active tab's mobile/desktop mode.
+    var userAgentProvider: () -> String = {
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
+    }
+    /// Cookies from the active tab's WKHTTPCookieStore for a URL.
+    var cookieProvider: (URL) async -> [HTTPCookie] = { _ in [] }
 
     private var segments: [HLSSegment] = []
     private var processed: Set<Int> = []
@@ -45,6 +51,15 @@ final class SubtitleEngine: ObservableObject {
     private var directDuration: Double = 0
     private var failedSegments = 0
     private var succeededSegments = 0
+    /// All stream candidates seen on the page, best first. If the
+    /// active one keeps failing extraction, fall through to the next
+    /// instead of dead-ending (pages often expose several CDNs).
+    private var candidates: [URL] = []
+    private var triedCandidates: Set<URL> = []
+    private var consecutiveFailures = 0
+    /// Cached full download of a direct file (fallback path), keyed
+    /// by stream URL. Reused for every slice; deleted on reset.
+    private var cachedFile: (url: URL, file: URL)?
 
     var isDirectMedia: Bool {
         guard let streamURL else { return false }
@@ -54,28 +69,50 @@ final class SubtitleEngine: ObservableObject {
 
     // MARK: - Public
 
-    /// Priority: HLS > direct media > DASH. A later .m3u8 replaces
-    /// a direct/DASH candidate; junk candidates never replace HLS.
+    /// Priority: HLS > direct media > DASH. Every candidate is
+    /// remembered; a better one takes over, and if the active one
+    /// fails extraction repeatedly the next candidate is tried.
     func setStream(_ url: URL) {
-        if streamURL == url { return }
         let ext = url.pathExtension.lowercased()
-        if let current = streamURL {
-            let curExt = current.pathExtension.lowercased()
-            if curExt == "m3u8" && ext != "m3u8" { return }
-            if ["mp4", "m4a", "mp3", "mov"].contains(curExt) && ext == "mpd" { return }
-            if ext == "m4s" { return } // lone segment, not playable alone
-        } else if ext == "m4s" {
-            phase = "检测视频流中"
-            status = "只检测到 DASH 分片（.m4s），还在找完整流地址…"
+        if ext == "m4s" {
+            if streamURL == nil {
+                phase = "检测视频流中"
+                status = "只检测到 DASH 分片（.m4s），还在找完整流地址…"
+            }
             return
         }
+        guard ["m3u8", "mp4", "m4a", "mp3", "mov", "mpd"].contains(ext) else { return }
+        if !candidates.contains(url) {
+            candidates.append(url)
+            candidates.sort { Self.priority($0) > Self.priority($1) }
+        }
+        if streamURL == url { return }
+        if let current = streamURL,
+           Self.priority(url) <= Self.priority(current),
+           consecutiveFailures < 2 {
+            return // keep current; candidate kept as fallback
+        }
+        activate(url)
+    }
+
+    private static func priority(_ url: URL) -> Int {
+        switch url.pathExtension.lowercased() {
+        case "m3u8": return 3
+        case "mp4", "m4a", "mp3", "mov": return 2
+        case "mpd": return 1
+        default: return 0
+        }
+    }
+
+    private func activate(_ url: URL) {
+        triedCandidates.insert(url)
         streamURL = url
         isMSEOnly = false
         segments = []
         processed = []
-        cues = []
         failedSegments = 0
-        succeededSegments = 0
+        consecutiveFailures = 0
+        let ext = url.pathExtension.lowercased()
         phase = "已检测到视频流"
         status = isDASH
             ? "检测到 DASH 流（.mpd），尝试解析分片…"
@@ -88,6 +125,18 @@ final class SubtitleEngine: ObservableObject {
             }
         }
         startWorker()
+    }
+
+    /// Switch to the next untried candidate after repeated failure.
+    /// Returns true if a switch happened.
+    @discardableResult
+    private func tryNextCandidate(reason: String) -> Bool {
+        guard let next = candidates.first(where: { !triedCandidates.contains($0) }) else {
+            return false
+        }
+        status = "\(reason)，换一个流地址重试（.\(next.pathExtension.lowercased())）…"
+        activate(next)
+        return true
     }
 
     func noteMSEOnly() {
@@ -105,6 +154,11 @@ final class SubtitleEngine: ObservableObject {
         segments = []
         processed = []
         cues = []
+        candidates = []
+        triedCandidates = []
+        consecutiveFailures = 0
+        if let cachedFile { try? FileManager.default.removeItem(at: cachedFile.file) }
+        cachedFile = nil
         phase = "检测视频流中"
         status = "还没检测到视频流，播放视频后自动检测"
     }
@@ -154,6 +208,10 @@ final class SubtitleEngine: ObservableObject {
                     self.processed.insert(next.index)
                     await self.process(segment: next)
                 } catch {
+                    if self.tryNextCandidate(
+                        reason: "读取视频流失败：\(error.localizedDescription)") {
+                        return // new worker started by activate()
+                    }
                     self.phase = "读取视频流失败"
                     self.status = "读取视频流失败：\(error.localizedDescription)"
                     try? await Task.sleep(nanoseconds: 5_000_000_000)
@@ -169,17 +227,57 @@ final class SubtitleEngine: ObservableObject {
 
     // MARK: - HLS playlist
 
-    private func fetchText(_ url: URL) async throws -> String {
-        var request = URLRequest(url: url)
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
-                         forHTTPHeaderField: "User-Agent")
+    /// Headers that make a download look like the page's own
+    /// request: tab UA, Referer = page, Origin, and the tab's
+    /// cookies for the stream host. CDNs commonly 403 without these.
+    private func requestHeaders(for url: URL) async -> [String: String] {
+        var headers = ["User-Agent": userAgentProvider(),
+                       "Accept": "*/*"]
         if let page = pageURLProvider() {
-            request.setValue(page.absoluteString, forHTTPHeaderField: "Referer")
+            headers["Referer"] = page.absoluteString
+            if let scheme = page.scheme, let host = page.host {
+                headers["Origin"] = "\(scheme)://\(host)"
+            }
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let cookies = await cookieProvider(url)
+        if !cookies.isEmpty {
+            headers["Cookie"] = cookies
+                .map { "\($0.name)=\($0.value)" }
+                .joined(separator: "; ")
+        }
+        return headers
+    }
+
+    private func makeRequest(_ url: URL, method: String = "GET",
+                             range: String? = nil) async -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        for (key, value) in await requestHeaders(for: url) {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        if let range { request.setValue(range, forHTTPHeaderField: "Range") }
+        return request
+    }
+
+    private static func httpError(_ code: Int, what: String) -> NSError {
+        let hint: String
+        switch code {
+        case 401, 403: hint = "无权限（CDN 拒绝，可能需要 Referer/Cookie 或链接已过期）"
+        case 404, 410: hint = "地址不存在或已过期"
+        case 416: hint = "服务器不支持范围请求"
+        case 429: hint = "请求太频繁被限流"
+        case 500...599: hint = "服务器错误"
+        default: hint = "请求被拒绝"
+        }
+        return NSError(domain: "StreamHTTP", code: code,
+                       userInfo: [NSLocalizedDescriptionKey:
+                                  "\(what) HTTP \(code)：\(hint)"])
+    }
+
+    private func fetchText(_ url: URL) async throws -> String {
+        let (data, response) = try await URLSession.shared.data(for: await makeRequest(url))
         if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-            throw NSError(domain: "HLS", code: http.statusCode,
-                          userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)，CDN 拒绝了分片列表请求"])
+            throw Self.httpError(http.statusCode, what: "分片列表")
         }
         return String(decoding: data, as: UTF8.self)
     }
@@ -278,16 +376,31 @@ final class SubtitleEngine: ObservableObject {
 
     /// Direct file: probe duration via AVAsset (range requests, no
     /// full download), then slice into 15s recognition windows.
+    /// If AVFoundation cannot read it remotely, download the file
+    /// (with page headers/cookies) and slice locally.
     private func prepareDirectMedia() async throws {
         guard let streamURL else { return }
+        var seconds: Double = 0
         let asset = AVURLAsset(url: streamURL, options: [
-            "AVURLAssetHTTPHeaderFieldsKey": requestHeaders()
+            "AVURLAssetHTTPHeaderFieldsKey": await requestHeaders(for: streamURL)
         ])
-        let duration = try await asset.load(.duration)
-        let seconds = CMTimeGetSeconds(duration)
+        if let duration = try? await asset.load(.duration) {
+            seconds = CMTimeGetSeconds(duration)
+        }
+        if !(seconds.isFinite && seconds > 0) {
+            // Remote probe failed: check HTTP status, then local file.
+            let probe = try await probeDirect(streamURL)
+            status = "直链远程读取失败，改为下载后本地提取…"
+            let local = try await downloadDirectFile(streamURL, expectedBytes: probe)
+            let localAsset = AVURLAsset(url: local)
+            if let duration = try? await localAsset.load(.duration) {
+                seconds = CMTimeGetSeconds(duration)
+            }
+        }
         guard seconds.isFinite, seconds > 0 else {
             phase = "读取视频流失败"
-            status = "直链文件读不到时长（可能需要登录/token 或不支持范围请求）"
+            status = "直链文件读不到时长（可能需要登录/token、DRM 或文件损坏）"
+            if tryNextCandidate(reason: status) { return }
             throw NSError(domain: "DirectMedia", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: status])
         }
@@ -301,10 +414,48 @@ final class SubtitleEngine: ObservableObject {
         status = "直链视频共 \(Int(seconds)) 秒，正在按段识别…"
     }
 
-    private func requestHeaders() -> [String: String] {
-        var headers = ["User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"]
-        if let page = pageURLProvider() { headers["Referer"] = page.absoluteString }
-        return headers
+    /// HEAD probe: surfaces the real HTTP status (403/404/…) and
+    /// content length instead of a generic extraction failure.
+    private func probeDirect(_ url: URL) async throws -> Int64? {
+        let request = await makeRequest(url, method: "HEAD")
+        let (_, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { return nil }
+        if http.statusCode >= 400 {
+            throw Self.httpError(http.statusCode, what: "直链")
+        }
+        let length = http.expectedContentLength
+        return length > 0 ? length : nil
+    }
+
+    /// Download a direct file once (headers+cookies, progress in
+    /// status) and cache it for all slices. Refuses >300MB.
+    private func downloadDirectFile(_ url: URL, expectedBytes: Int64?) async throws -> URL {
+        if let cachedFile, cachedFile.url == url,
+           FileManager.default.fileExists(atPath: cachedFile.file.path) {
+            return cachedFile.file
+        }
+        let limit: Int64 = 300 * 1024 * 1024
+        if let expectedBytes, expectedBytes > limit {
+            throw NSError(domain: "DirectMedia", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey:
+                            "直链文件约 \(expectedBytes / 1024 / 1024)MB，超过 300MB 不整片下载"])
+        }
+        phase = "识别中"
+        status = expectedBytes.map { "正在下载直链文件（约 \($0 / 1024 / 1024)MB）后本地提取…" }
+            ?? "正在下载直链文件后本地提取…"
+        let request = await makeRequest(url)
+        let (tempURL, response) = try await URLSession.shared.download(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw Self.httpError(http.statusCode, what: "直链下载")
+        }
+        let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("direct-cache-\(UUID().uuidString).\(ext)")
+        try FileManager.default.moveItem(at: tempURL, to: dest)
+        if let cachedFile { try? FileManager.default.removeItem(at: cachedFile.file) }
+        cachedFile = (url, dest)
+        return dest
     }
 
     /// Minimal DASH: explicit SegmentList/SegmentURL or BaseURL .m4s
@@ -334,10 +485,17 @@ final class SubtitleEngine: ObservableObject {
             if isDirectMedia {
                 guard let audioURL = await exportDirectSlice(segment: segment) else {
                     failedSegments += 1
+                    consecutiveFailures += 1
                     phase = "识别失败"
-                    status = "直链第 \(Int(segment.start)) 秒音频提取失败（服务器可能不支持范围请求）"
+                    if consecutiveFailures >= 2,
+                       tryNextCandidate(reason: "当前流音频提取连续失败") {
+                        return
+                    }
+                    // status already set to the specific reason
+                    // (HTTP code / range / size) by the fallback chain.
                     return
                 }
+                consecutiveFailures = 0
                 defer { try? FileManager.default.removeItem(at: audioURL) }
                 await recognizeAndPublish(segment: segment, audioURL: audioURL)
                 return
@@ -355,6 +513,11 @@ final class SubtitleEngine: ObservableObject {
             await recognizeAndPublish(segment: segment, audioURL: audioURL)
         } catch {
             failedSegments += 1
+            consecutiveFailures += 1
+            if consecutiveFailures >= 3, succeededSegments == 0,
+               tryNextCandidate(reason: "当前流分片连续失败") {
+                return
+            }
             phase = succeededSegments > 0 ? "识别中" : "识别失败"
             status = "分片处理失败，跳过一段：\(error.localizedDescription)"
         }
@@ -376,15 +539,55 @@ final class SubtitleEngine: ObservableObject {
         cues.sort { $0.start < $1.start }
         if cues.count > 300 { cues.removeFirst(cues.count - 300) }
         succeededSegments += 1
+        consecutiveFailures = 0
         phase = "识别中"
         status = "字幕识别中（已出 \(cues.count) 条）"
     }
 
-    /// Export one time window of a remote direct-media file to m4a.
+    /// Export one time window of a direct-media file to m4a.
+    /// Chain: 1) remote AVAsset export (headers+cookies);
+    /// 2) cached local download, export slice; 3) manual Range
+    /// download of a progressive chunk, export slice. On failure
+    /// `status` carries the specific reason (HTTP code etc.).
     private func exportDirectSlice(segment: HLSSegment) async -> URL? {
-        let asset = AVURLAsset(url: segment.url, options: [
-            "AVURLAssetHTTPHeaderFieldsKey": requestHeaders()
+        // Cached local file first if we already have it.
+        if let cachedFile, cachedFile.url == segment.url {
+            if let out = await exportSlice(asset: AVURLAsset(url: cachedFile.file),
+                                           segment: segment) {
+                return out
+            }
+        }
+        let remote = AVURLAsset(url: segment.url, options: [
+            "AVURLAssetHTTPHeaderFieldsKey": await requestHeaders(for: segment.url)
         ])
+        if let out = await exportSlice(asset: remote, segment: segment) {
+            return out
+        }
+        // Remote export failed — find out why, then download.
+        do {
+            let expected = try await probeDirect(segment.url)
+            let local = try await downloadDirectFile(segment.url, expectedBytes: expected)
+            if let out = await exportSlice(asset: AVURLAsset(url: local),
+                                           segment: segment) {
+                return out
+            }
+            status = "直链第 \(Int(segment.start)) 秒音频提取失败：文件已下载但读不出音轨（编码不支持或 DRM）"
+            return nil
+        } catch let error as NSError where error.domain == "DirectMedia" && error.code == 2 {
+            // Too big to download whole: progressive Range chunk
+            // from the start through this segment (moov permitting).
+            if let out = await exportViaRangeChunk(segment: segment) {
+                return out
+            }
+            status = "直链第 \(Int(segment.start)) 秒音频提取失败：\(error.localizedDescription)，分段下载也读不出"
+            return nil
+        } catch {
+            status = "直链第 \(Int(segment.start)) 秒音频提取失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    private func exportSlice(asset: AVAsset, segment: HLSSegment) async -> URL? {
         guard let session = AVAssetExportSession(asset: asset,
                                                  presetName: AVAssetExportPresetAppleM4A) else {
             return nil
@@ -404,17 +607,36 @@ final class SubtitleEngine: ObservableObject {
         return nil
     }
 
-    private func download(segment: HLSSegment) async throws -> URL {
-        var request = URLRequest(url: segment.url)
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
-                         forHTTPHeaderField: "User-Agent")
-        if let page = pageURLProvider() {
-            request.setValue(page.absoluteString, forHTTPHeaderField: "Referer")
+    /// Manual Range download: bytes from 0 through the end of this
+    /// segment (estimated from duration), capped at 128MB.
+    private func exportViaRangeChunk(segment: HLSSegment) async -> URL? {
+        guard directDuration > 0,
+              let expected = try? await probeDirect(segment.url),
+              let total = expected, total > 0 else { return nil }
+        let bytesPerSecond = Double(total) / directDuration
+        let wanted = Int64(bytesPerSecond * (segment.end + 5))
+        let cap: Int64 = 128 * 1024 * 1024
+        let end = min(min(wanted, cap), total) - 1
+        guard end > 0 else { return nil }
+        let request = await makeRequest(segment.url, range: "bytes=0-\(end)")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 206 || http.statusCode == 200 else {
+            return nil
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let ext = segment.url.pathExtension.isEmpty ? "mp4" : segment.url.pathExtension
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("range-\(UUID().uuidString).\(ext)")
+        guard (try? data.write(to: file)) != nil else { return nil }
+        defer { try? FileManager.default.removeItem(at: file) }
+        return await exportSlice(asset: AVURLAsset(url: file), segment: segment)
+    }
+
+    private func download(segment: HLSSegment) async throws -> URL {
+        let (data, response) = try await URLSession.shared.data(
+            for: await makeRequest(segment.url))
         if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-            throw NSError(domain: "HLS", code: http.statusCode,
-                          userInfo: [NSLocalizedDescriptionKey: "分片 HTTP \(http.statusCode)"])
+            throw Self.httpError(http.statusCode, what: "分片")
         }
         let ext = segment.url.pathExtension.isEmpty ? "ts" : segment.url.pathExtension
         let fileURL = FileManager.default.temporaryDirectory

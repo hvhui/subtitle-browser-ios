@@ -149,7 +149,7 @@ struct SettingsView: View {
                             Text(mode.label).tag(mode)
                         }
                     }
-                    Text("地址栏输入文字会用所选搜索引擎搜索；输入网址直接打开。当前页面手机版/电脑版切换在地址栏左侧 AA 菜单里，切换后会重新载入。网站自动跳转到 App 会被拦截，留在网页版。")
+                    Text("地址栏输入文字会用所选搜索引擎搜索；输入网址直接打开。当前页面手机版/电脑版切换在地址栏左侧页面菜单（滑杆图标）里，切换后会重新载入。网站自动跳转到 App 会被拦截，留在网页版。")
                         .font(.body)
                         .foregroundStyle(.secondary)
                 }

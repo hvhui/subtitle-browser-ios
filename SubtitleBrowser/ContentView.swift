@@ -406,7 +406,9 @@ struct ContentView: View {
         $editingText
     }
 
-    /// Safari AA menu: mobile/desktop site + search engine choice.
+    /// Page menu: mobile/desktop site + search engine choice.
+    /// Icon is sliders (settings), not AA — AA implies text size,
+    /// which this menu does not contain.
     private var pageMenu: some View {
         Menu {
             Picker("网站版本", selection: Binding(
@@ -424,16 +426,13 @@ struct ContentView: View {
                 }
             }
         } label: {
-            // Safari AA: small A + larger A, gray, baseline-aligned.
-            HStack(alignment: .firstTextBaseline, spacing: 0) {
-                Text("A").font(.system(size: 11))
-                Text("A").font(.system(size: 17))
-            }
-            .foregroundStyle(.secondary)
+            Image(systemName: "slider.horizontal.3")
+                .font(.body.weight(.medium))
+                .foregroundStyle(.secondary)
             .frame(width: 44, height: 52)
             .contentShape(Rectangle())
         }
-        .accessibilityLabel("页面菜单，手机版或电脑版、搜索引擎")
+        .accessibilityLabel("页面菜单")
     }
 
     /// Autocomplete above the chrome while editing: direct/search,
@@ -513,7 +512,7 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 8)
             } else {
-                // Lock + host truly centered like Safari; AA menu
+                // Lock + host truly centered like Safari; page menu
                 // leading, reload trailing, neither shifts the center.
                 Button {
                     editingText = ""

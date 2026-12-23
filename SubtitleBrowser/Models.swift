@@ -112,7 +112,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     }
 }
 
-/// Mobile vs desktop site, Safari "AA" menu style. Per-tab state;
+/// Mobile vs desktop site, page-menu style. Per-tab state;
 /// the default for new tabs is persisted.
 enum SiteMode: String, CaseIterable, Identifiable {
     case mobile = "mobile"
