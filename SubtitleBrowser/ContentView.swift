@@ -22,6 +22,7 @@ struct ContentView: View {
     @AppStorage("recognitionEngine") private var engineRaw: String = RecognitionEngine.whisperJapanese.rawValue
 
     @State private var showSettings = false
+    @State private var autoRunSelfTest = false
     @State private var showTabs = false
     @State private var showLibrary = false
     @State private var isEditingAddress = false
@@ -86,7 +87,8 @@ struct ContentView: View {
                          modeRaw: $modeRaw,
                          delay: $delay,
                          sourceLanguageRaw: $sourceLanguageRaw,
-                         engineRaw: $engineRaw)
+                         engineRaw: $engineRaw,
+                         autoRunSelfTest: $autoRunSelfTest)
                 .environmentObject(model)
                 .environmentObject(translator)
                 .presentationDetents([.medium, .large])
@@ -238,6 +240,18 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 32)
+
+                    if !model.isPrivate {
+                        Button {
+                            autoRunSelfTest = true
+                            showSettings = true
+                        } label: {
+                            Label("测试字幕", systemImage: "captions.bubble")
+                                .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.glass)
+                        .accessibilityHint("不用打开网站，用合成日语样本检查识别和翻译是否正常")
+                    }
 
                     if !model.isPrivate && !model.bookmarks.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {

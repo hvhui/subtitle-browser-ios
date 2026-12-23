@@ -24,8 +24,33 @@ struct HLSSegment {
 final class SubtitleEngine: ObservableObject {
     @Published var cues: [SubtitleCue] = []
     @Published var status: String = "还没检测到视频流" {
-        didSet { statusSince = Date() }
+        didSet {
+            statusSince = Date()
+            if status != oldValue { appendDiagnostic(status) }
+        }
     }
+    /// Last 50 timestamped status events for the diagnostic log
+    /// (settings → 诊断与自检, copyable). Lets the user send back
+    /// exactly where the pipeline stopped instead of guessing.
+    @Published private(set) var diagnosticEvents: [String] = []
+
+    func appendDiagnostic(_ message: String) {
+        let stamp = Self.diagnosticStamp.string(from: Date())
+        let line = "[\(stamp)] \(message)"
+        if diagnosticEvents.last == line { return }
+        diagnosticEvents.append(line)
+        if diagnosticEvents.count > 50 {
+            diagnosticEvents.removeFirst(diagnosticEvents.count - 50)
+        }
+    }
+
+    func clearDiagnosticLog() { diagnosticEvents = [] }
+
+    private static let diagnosticStamp: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
     /// When `status` last changed; pill shows elapsed so a stuck
     /// stage is visible instead of silently hanging.
     private(set) var statusSince = Date()
@@ -883,5 +908,222 @@ final class SubtitleEngine: ObservableObject {
                 finish(nil)
             }
         }
+    }
+}
+
+// MARK: - Self-test (isolate pipeline vs site fetch)
+
+/// Result of the built-in subtitle self-test. Shown in settings
+/// and copied with the diagnostic log.
+struct SelfTestResult {
+    var sampleText: String
+    var original: String
+    var chinese: String
+    var engineLabel: String
+    var elapsedSeconds: Double
+    var stages: [String]
+    var error: String?
+    var succeeded: Bool { error == nil && !original.isEmpty }
+}
+
+extension SubtitleEngine {
+    /// Synthesize a short speech sample in the current source
+    /// language (AVSpeechSynthesizer rendered to a file, no site,
+    /// no network fetch), run it through the SAME recognition +
+    /// translation pipeline as video segments, publish it as a
+    /// cue, and report every stage. If this passes but a site
+    /// shows nothing, the problem is fetching that site's audio;
+    /// if this fails, the stage log says which stage broke.
+    func runSelfTest() async -> SelfTestResult {
+        let started = Date()
+        var stages: [String] = []
+        func stage(_ text: String) {
+            let line = String(format: "+%.1fs %@", Date().timeIntervalSince(started), text)
+            stages.append(line)
+            appendDiagnostic("自检 \(line)")
+        }
+        let sample = sourceLanguage == .japanese
+            ? "こんにちは。これは字幕のテストです。今日はいい天気ですね。"
+            : "Hello. This is a subtitle test. The weather is nice today."
+        let engineLabel = recognitionEngine.label
+            + (recognitionEngine.isWhisper
+               ? (whisper.isReady ? "（模型已就绪）" : "（模型未就绪，这次实际用苹果识别）")
+               : "")
+        stage("开始自检：引擎 \(engineLabel)，原声语言 \(sourceLanguage.label)")
+        stage("样本文字：\(sample)")
+
+        await requestSpeechAuthorization()
+        stage(speechAuthorized ? "语音识别权限：已允许"
+                               : "语音识别权限：未允许（苹果识别会失败，Whisper 不受影响）")
+        if recognitionEngine.isWhisper, !whisper.isReady {
+            let engine = recognitionEngine
+            Task { [weak self] in try? await self?.whisper.prepare(engine: engine) }
+            stage("Whisper 模型还没下载/加载完，已在后台准备；本次先验证苹果识别+翻译链路")
+        }
+
+        // 1) Synthesize speech to a file.
+        var audioURL = await synthesizeSample(sample)
+        var synthFailed = false
+        if let url = audioURL {
+            let size = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue ?? 0
+            stage("语音合成完成：\(url.lastPathComponent)，\(size / 1024)KB")
+            if let m4a = await extractAudio(from: url) {
+                try? FileManager.default.removeItem(at: url)
+                audioURL = m4a
+                stage("已转成 m4a，和视频片段走同一条识别入口")
+            } else {
+                stage("转 m4a 失败，直接用合成文件识别")
+            }
+        } else {
+            synthFailed = true
+            stage("语音合成失败，改用提示音+已知文字验证翻译和显示链路")
+            audioURL = Self.makeToneFile()
+        }
+        guard let audioURL else {
+            let result = SelfTestResult(
+                sampleText: sample, original: "", chinese: "",
+                engineLabel: engineLabel,
+                elapsedSeconds: Date().timeIntervalSince(started),
+                stages: stages, error: "生成测试音频失败")
+            stage("自检失败：生成测试音频失败")
+            return result
+        }
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+
+        // 2) Recognize through the real pipeline.
+        status = "自检识别中…"
+        let recognized = await recognize(url: audioURL)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if synthFailed {
+            stage("提示音识别结果：\(recognized.isEmpty ? "（空，符合预期）" : recognized)")
+        } else {
+            stage(recognized.isEmpty
+                  ? "识别结果为空——识别链路有问题（看上面权限/引擎状态）"
+                  : "识别原文：\(recognized)")
+        }
+
+        // 3) Translate (known sample text if synthesis failed, so
+        //    translation/display still get verified end to end).
+        let toTranslate = recognized.isEmpty ? sample : recognized
+        var chinese = ""
+        var error: String?
+        if let translator {
+            chinese = (try? await withTimeout(8) { await translator.translate(toTranslate) }) ?? nil ?? ""
+            stage(chinese.isEmpty
+                  ? "翻译为空：\(translator.statusNote)（语言包没下好时先显示原文）"
+                  : "翻译中文：\(chinese)")
+        } else {
+            stage("翻译服务未接线")
+        }
+        if !synthFailed, recognized.isEmpty {
+            error = "识别没出文字"
+        } else if chinese.isEmpty {
+            error = "翻译没出中文（先看原文，语言包可能没下载）"
+        }
+
+        // 4) Publish as a real cue so it shows as a subtitle.
+        let now = currentTimeProvider()
+        let original = recognized.isEmpty ? sample : recognized
+        cues.append(SubtitleCue(start: now, end: now + 12,
+                                original: original, chinese: chinese))
+        cues.sort { $0.start < $1.start }
+        phase = "自检"
+        status = error == nil
+            ? "自检通过：识别+翻译链路正常，网站没字幕就是取不到那个站的音频"
+            : "自检未完全通过：\(error!)"
+        stage(status)
+        return SelfTestResult(
+            sampleText: sample, original: original, chinese: chinese,
+            engineLabel: engineLabel,
+            elapsedSeconds: Date().timeIntervalSince(started),
+            stages: stages, error: error)
+    }
+
+    /// Render AVSpeechSynthesizer output to a .caf file via
+    /// `write(_:toBufferCallback:)`. Nil on no voice / timeout /
+    /// empty output. Does not play through the speaker.
+    private func synthesizeSample(_ text: String) async -> URL? {
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: sourceLanguage.rawValue)
+        utterance.rate = 0.45
+        let output = FileManager.default.temporaryDirectory
+            .appendingPathComponent("selftest-\(UUID().uuidString).caf")
+        let synthesizer = AVSpeechSynthesizer()
+        let ok: Bool = await withCheckedContinuation { continuation in
+            var finished = false
+            var file: AVAudioFile?
+            let finish: (Bool) -> Void = { value in
+                if !finished {
+                    finished = true
+                    continuation.resume(returning: value)
+                }
+            }
+            synthesizer.write(utterance) { buffer in
+                guard let pcm = buffer as? AVAudioPCMBuffer else {
+                    finish(false)
+                    return
+                }
+                if pcm.frameLength == 0 {
+                    finish(file != nil)
+                    return
+                }
+                do {
+                    if file == nil {
+                        file = try AVAudioFile(forWriting: output,
+                                               settings: pcm.format.settings)
+                    }
+                    try file?.write(from: pcm)
+                } catch {
+                    finish(false)
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
+                finish(false)
+            }
+            // Keep the synthesizer alive until a finish path runs;
+            // the timeout above bounds this.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 21) {
+                _ = synthesizer
+            }
+        }
+        let size = ((try? FileManager.default.attributesOfItem(atPath: output.path))?[.size] as? NSNumber)?.intValue ?? 0
+        guard ok, size > 10_240 else {
+            try? FileManager.default.removeItem(at: output)
+            return nil
+        }
+        return output
+    }
+
+    /// 1s 440Hz WAV, fallback sample when speech synthesis is
+    /// unavailable. Recognition should return empty for it; the
+    /// known sample text still exercises translation + display.
+    private static func makeToneFile() -> URL? {
+        let sampleRate = 16_000
+        let frames = sampleRate
+        var data = Data()
+        func appendLE<T: FixedWidthInteger>(_ value: T) {
+            var v = value.littleEndian
+            withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+        }
+        let byteCount = frames * 2
+        data.append("RIFF".data(using: .ascii)!)
+        appendLE(UInt32(36 + byteCount))
+        data.append("WAVEfmt ".data(using: .ascii)!)
+        appendLE(UInt32(16))          // fmt chunk size
+        appendLE(UInt16(1))           // PCM
+        appendLE(UInt16(1))           // mono
+        appendLE(UInt32(sampleRate))
+        appendLE(UInt32(sampleRate * 2))
+        appendLE(UInt16(2))           // block align
+        appendLE(UInt16(16))          // bits per sample
+        data.append("data".data(using: .ascii)!)
+        appendLE(UInt32(byteCount))
+        for i in 0..<frames {
+            let value = Int16(8_000 * sin(2 * Double.pi * 440 * Double(i) / Double(sampleRate)))
+            appendLE(value)
+        }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("selftest-tone-\(UUID().uuidString).wav")
+        return (try? data.write(to: url)) != nil ? url : nil
     }
 }

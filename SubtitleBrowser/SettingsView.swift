@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Subtitle settings sheet. Per Apple HIG, standard components
 /// (sheet, Form, sliders, segmented pickers, toolbar) adopt Liquid
@@ -19,10 +20,16 @@ struct SettingsView: View {
     @Binding var delay: Double
     @Binding var sourceLanguageRaw: String
     @Binding var engineRaw: String
+    /// Start-page「测试字幕」opens settings with this set; the
+    /// self-test runs once on appear.
+    @Binding var autoRunSelfTest: Bool
 
     @State private var workerURL: String = CloudRecognitionService.workerURL
     @State private var workerToken: String = CloudRecognitionService.cloudflareToken
     @State private var groqKey: String = CloudRecognitionService.groqAPIKey
+    @State private var selfTestRunning = false
+    @State private var selfTestResult: SelfTestResult?
+    @State private var logCopied = false
 
     var body: some View {
         NavigationStack {
@@ -159,6 +166,83 @@ struct SettingsView: View {
                     Text(model.engine.status).font(.body)
                     Text(translator.statusNote).font(.body)
                 }
+
+                Section("诊断与自检") {
+                    Text("一条字幕都没见过时先点这个：它不打开任何网站，用合成的日语样本走完整的识别+翻译链路。自检通过但网站没字幕，问题在取那个站的音频；自检失败，下面日志会写卡在哪一步。")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        runSelfTest()
+                    } label: {
+                        HStack {
+                            if selfTestRunning {
+                                ProgressView()
+                            }
+                            Text(selfTestRunning ? "自检中…" : "测试字幕")
+                        }
+                    }
+                    .disabled(selfTestRunning)
+                    .frame(minHeight: 44)
+
+                    if let result = selfTestResult {
+                        VStack(spacing: 6) {
+                            Text(result.original.isEmpty ? "（没识别出原文）" : result.original)
+                                .font(.system(size: max(14, fontSize * 0.8), weight: .semibold))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color.black.opacity(max(backgroundOpacity, 0.55)))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            Text(result.chinese.isEmpty ? "（没翻译出中文）" : result.chinese)
+                                .font(.system(size: fontSize, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color.black.opacity(max(backgroundOpacity, 0.55)))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            Text(result.succeeded
+                                 ? "自检通过（\(String(format: "%.1f", result.elapsedSeconds))秒，\(result.engineLabel)）"
+                                 : "自检未完全通过：\(result.error ?? "未知")（\(String(format: "%.1f", result.elapsedSeconds))秒，\(result.engineLabel)）")
+                                .font(.body)
+                                .foregroundStyle(result.succeeded ? .green : .orange)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+
+                        Text(result.stages.joined(separator: "\n"))
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    }
+
+                    if model.engine.diagnosticEvents.isEmpty {
+                        Text("还没有诊断日志。播放视频或点「测试字幕」后，这里会记录最近 50 条状态。")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(model.engine.diagnosticEvents.reversed().joined(separator: "\n"))
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    }
+                    Button(logCopied ? "已复制诊断日志" : "复制诊断日志") {
+                        UIPasteboard.general.string = diagnosticReport
+                        logCopied = true
+                    }
+                    .frame(minHeight: 44)
+                    Button("清空诊断日志", role: .destructive) {
+                        model.engine.clearDiagnosticLog()
+                        logCopied = false
+                    }
+                    .frame(minHeight: 44)
+                }
+            }
+            .onAppear {
+                if autoRunSelfTest {
+                    autoRunSelfTest = false
+                    runSelfTest()
+                }
             }
             .navigationTitle("Curtain 设置")
             .navigationBarTitleDisplayMode(.inline)
@@ -169,6 +253,38 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    private func runSelfTest() {
+        guard !selfTestRunning else { return }
+        selfTestRunning = true
+        logCopied = false
+        Task {
+            let result = await model.engine.runSelfTest()
+            selfTestResult = result
+            selfTestRunning = false
+        }
+    }
+
+    private var diagnosticReport: String {
+        var lines = [
+            "Curtain 诊断日志",
+            "页面状态：\(model.pageStatus)",
+            "字幕状态：\(model.engine.phase)：\(model.engine.status)",
+            "识别引擎：\(model.engine.recognitionEngine.label)",
+            "Whisper：\(model.engine.whisper.modelStatus)",
+            "翻译：\(translator.statusNote)",
+            "已出字幕：\(model.engine.cues.count) 条",
+        ]
+        if let result = selfTestResult {
+            lines.append("自检：\(result.succeeded ? "通过" : "未完全通过 \(result.error ?? "")")，\(String(format: "%.1f", result.elapsedSeconds))秒，\(result.engineLabel)")
+            lines.append("自检原文：\(result.original)")
+            lines.append("自检中文：\(result.chinese)")
+            lines.append(contentsOf: result.stages.map { "自检 \($0)" })
+        }
+        lines.append("--- 最近状态（新→旧）---")
+        lines.append(contentsOf: model.engine.diagnosticEvents.reversed())
+        return lines.joined(separator: "\n")
     }
 
     private var preview: some View {
