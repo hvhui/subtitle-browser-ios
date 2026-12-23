@@ -38,7 +38,7 @@ final class WhisperService: ObservableObject {
             return Spec(variant: "large-v3-v20240930_626MB",
                         repo: "argmaxinc/whisperkit-coreml",
                         displayName: "Whisper large-v3-turbo 模型")
-        case .apple:
+        case .apple, .cloudflare, .groq:
             return nil
         }
     }
